@@ -6,21 +6,32 @@
 //! (`G17 G21 G40 G49 G80 G90`) that matches what most shop-floor operators
 //! expect at the top of a program.
 //!
-//! Continuous 5-axis output uses **TCPM** (G43.4 H<n>) and emits the tool
-//! tip position together with the tool-axis vector as `I/J/K` words — the
-//! controller resolves the kinematics. This is the convention Fusion 360
-//! and Mastercam use when posting Fanuc 30i/31i 5-axis programs.
+//! Continuous 5-axis output uses **TCP type 1** — `G43.4 H<n>` with the tool
+//! tip programmed in workpiece coordinates and the orientation given as
+//! **rotary axis words** (`A`/`C`). This is what Fanuc 30i/31i controls
+//! expect from G43.4.
 //!
-//! Indexed (3+2 / 4+1) passes fall back to joint-space A/C output with
-//! plain G94 feed-per-minute so the post stays useful on older controllers
-//! without TCPM.
+//! Vector programming — supplying the tool axis as `I/J/K` instead of axis
+//! words — is a *different* mode, `G43.5` (TCP type 2), and is an extra-cost
+//! option many machines do not have. An earlier version of this post emitted
+//! G43.4 together with I/J/K, which is the two modes crossed: a 30i either
+//! alarms on the unexpected words or ignores the vectors and cuts with
+//! whatever rotary position happens to be active. If your control does have
+//! type 2 and you prefer vectors, the change is `G43.5` plus I/J/K in place
+//! of A/C — but type 1 is the safer default and is what we emit.
+//!
+//! Indexed (3+2 / 4+1) passes need no TCP at all: the rotaries are positioned
+//! once and the pass runs as ordinary 3-axis motion in joint space under
+//! plain `G43` and G94 feed-per-minute, so the post stays useful on older
+//! controllers without any TCP option.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use openmill_core::{
-    Coolant, MachineConfig, MoveType, Operation, PostConfig, TableTable, Tool, Toolpath, Units,
+    Coolant, JointSolver, MachineConfig, MoveType, Operation, PostConfig, TableTable, Tool,
+    Toolpath, Units,
 };
 
-use crate::feed_rate::joints_for_point;
+use crate::feed_rate::unreachable_msg;
 use crate::traits::{spindle_command_for, PostProcessor};
 
 /// Fanuc-style post-processor.
@@ -64,6 +75,8 @@ impl PostProcessor for FanucPost {
         machine: &MachineConfig,
     ) -> Result<Vec<(String, Option<usize>)>> {
         let tt = TableTable::new(machine.clone())?;
+        // One solver for the whole toolpath keeps A/C continuous across it.
+        let mut solver = JointSolver::new(&tt);
         let mut out = Vec::new();
         let mut n = SeqNum::new();
 
@@ -72,9 +85,11 @@ impl PostProcessor for FanucPost {
         out.push((format!("({})\n", toolpath.name), None));
 
         if indexed {
-            // Emit rotary index move before any cutting.
+            // Emit rotary index move before any cutting; the pass then runs
+            // in joint space under the plain G43 set at tool change.
             if let Some(first) = toolpath.points.first() {
-                let [_x, _y, _z, a, c] = joints_for_point(&tt, first)?;
+                let [_x, _y, _z, a, c] = solver.clone().solve_point(&tt, first)
+                    .with_context(|| unreachable_msg(&toolpath.name, 0))?;
                 if a.abs() > 1e-3 || c.abs() > 1e-3 {
                     out.push((
                         format!("N{} G0 A{:.3} C{:.3}\n", n.next(), a, c),
@@ -84,34 +99,34 @@ impl PostProcessor for FanucPost {
             }
             out.push((format!("N{} G94\n", n.next()), None));
         } else {
-            // Continuous 5-axis: use G43.4 TCPM. The controller resolves
-            // rotaries from the I/J/K tool-axis vector we emit per point.
-            // (Tool-length comp number is set on tool change; G43.4 stays
-            // active across cuts so we don't re-emit it here.)
+            // Continuous 5-axis: TCP type 1. From here the control keeps the
+            // tool tip on the programmed workpiece coordinate while the
+            // rotaries move, so XYZ below is the tip and A/C are axis words.
+            out.push((
+                format!("N{} G43.4 H{} (TCP on)\n", n.next(), toolpath.tool_id),
+                None,
+            ));
             out.push((format!("N{} G94\n", n.next()), None));
         }
 
         for (i, pt) in toolpath.points.iter().enumerate() {
-            // Tool tip in workpiece coordinates.
-            let x = pt.position.x;
-            let y = pt.position.y;
-            let z = pt.position.z;
-            // Tool axis vector (tip → shank) in workpiece coordinates.
-            let axis = pt.orientation.as_ref();
-            let (ax, ay, az) = (axis.x, axis.y, axis.z);
+            let [jx, jy, jz, a, c] = solver.solve_point(&tt, pt)
+                .with_context(|| unreachable_msg(&toolpath.name, i))?;
 
             match pt.move_type {
                 MoveType::Rapid | MoveType::Retract => {
                     if indexed {
-                        let [jx, jy, jz, _a, _c] = joints_for_point(&tt, pt)?;
                         out.push((
                             format!("N{} G0 X{jx:.3} Y{jy:.3} Z{jz:.3}\n", n.next()),
                             Some(i),
                         ));
                     } else {
+                        // Under TCP the programmed point is the tool tip in
+                        // workpiece coordinates, not the joint position.
+                        let (x, y, z) = (pt.position.x, pt.position.y, pt.position.z);
                         out.push((
                             format!(
-                                "N{} G0 X{x:.3} Y{y:.3} Z{z:.3} I{ax:.4} J{ay:.4} K{az:.4}\n",
+                                "N{} G0 X{x:.3} Y{y:.3} Z{z:.3} A{a:.3} C{c:.3}\n",
                                 n.next()
                             ),
                             Some(i),
@@ -121,7 +136,6 @@ impl PostProcessor for FanucPost {
                 MoveType::Linear | MoveType::LeadIn | MoveType::LeadOut => {
                     let f = pt.feed_rate.max(1.0);
                     if indexed {
-                        let [jx, jy, jz, _a, _c] = joints_for_point(&tt, pt)?;
                         out.push((
                             format!(
                                 "N{} G1 X{jx:.3} Y{jy:.3} Z{jz:.3} F{f:.1}\n",
@@ -130,9 +144,10 @@ impl PostProcessor for FanucPost {
                             Some(i),
                         ));
                     } else {
+                        let (x, y, z) = (pt.position.x, pt.position.y, pt.position.z);
                         out.push((
                             format!(
-                                "N{} G1 X{x:.3} Y{y:.3} Z{z:.3} I{ax:.4} J{ay:.4} K{az:.4} F{f:.1}\n",
+                                "N{} G1 X{x:.3} Y{y:.3} Z{z:.3} A{a:.3} C{c:.3} F{f:.1}\n",
                                 n.next()
                             ),
                             Some(i),
@@ -140,6 +155,11 @@ impl PostProcessor for FanucPost {
                     }
                 }
             }
+        }
+
+        // Leave TCP off so the next toolpath starts from a known state.
+        if !indexed {
+            out.push((format!("N{} G49 (TCP off)\n", n.next()), None));
         }
 
         Ok(out)
@@ -152,9 +172,9 @@ impl PostProcessor for FanucPost {
         //   G91 G28 Z0 (rapid to home in Z — protect the cutter on a swap)
         //   T<n>     (preselect)
         //   M6       (swap)
-        //   G43.4 H<n>   (TCPM-aware tool-length comp, active for both
-        //                 indexed and continuous paths; on older machines
-        //                 substitute G43 manually)
+        //   G43 H<n> (plain tool-length comp — valid on every Fanuc-family
+        //             control, TCP option or not. Continuous passes upgrade
+        //             to G43.4 for their own duration in process_toolpath.)
         //   M01      (optional stop — operator can verify tool before run)
         let mut s = String::new();
         s.push_str("M9\n");
@@ -162,7 +182,7 @@ impl PostProcessor for FanucPost {
         s.push_str("G91 G28 Z0\n");
         s.push_str("G90\n");
         s.push_str(&format!("T{} M6 (Tool change: {})\n", tool.id, tool.name));
-        s.push_str(&format!("G43.4 H{}\n", tool.id));
+        s.push_str(&format!("G43 H{}\n", tool.id));
         s.push_str("M01\n");
         if let Some(extra) = &tool.tool_change_gcode {
             for line in extra.lines() {
@@ -256,13 +276,16 @@ mod tests {
     }
 
     #[test]
-    fn tool_change_uses_m06_g434() {
+    fn tool_change_uses_m06_and_plain_g43() {
         let post = FanucPost;
         let mut tool = openmill_core::Tool::flat_end(7, "10mm flat", 10.0, 25.0);
         tool.tool_change_gcode = Some("(custom setup)".into());
         let tc = post.tool_change(&tool);
         assert!(tc.contains("T7 M6"),  "missing preselect + swap: {tc}");
-        assert!(tc.contains("G43.4 H7"), "missing TCPM-aware TLC: {tc}");
+        // Plain G43 at tool change: TCP is a per-toolpath mode, and a machine
+        // without the option must still be able to run indexed programs.
+        assert!(tc.contains("G43 H7"), "missing tool-length comp: {tc}");
+        assert!(!tc.contains("G43.4"), "TCP must not be forced at tool change: {tc}");
         assert!(tc.contains("M9"),     "should drop coolant before swap");
         assert!(tc.contains("M5"),     "should stop spindle before swap");
         assert!(tc.contains("M01"),    "should pause for operator verify");
@@ -297,8 +320,14 @@ mod tests {
         }
     }
 
+    /// Continuous 5-axis is TCP **type 1**: `G43.4` with rotary axis words.
+    ///
+    /// Regression: this post used to emit G43.4 together with I/J/K tool-axis
+    /// vectors. Vectors belong to G43.5 (type 2, a separate option), so a 30i
+    /// given that combination either alarms or ignores the vectors and cuts at
+    /// whatever rotary position was already active.
     #[test]
-    fn continuous_pass_uses_tcpm_ijk() {
+    fn continuous_pass_uses_g434_with_axis_words() {
         let machine = default_machine();
         let post = FanucPost;
         let ax = Unit::new_normalize(Vector3::new(0.2, 0.0, 0.98));
@@ -319,14 +348,87 @@ mod tests {
         });
         let gcode = post.process_toolpath(&tp, &machine).unwrap()
             .into_iter().map(|(s, _)| s).collect::<String>();
+
+        assert!(gcode.contains("G43.4 H2"), "continuous pass must turn TCP on: {gcode}");
+        assert!(gcode.contains("G49"), "continuous pass must turn TCP off again: {gcode}");
+        assert!(!gcode.contains("G43.5"), "we program type 1, not type 2: {gcode}");
+
         let g1_line = gcode.lines().find(|l| l.contains("G1 ")).unwrap();
-        // TCPM lines emit tool tip XYZ and tool-axis IJK rather than A/C.
         assert!(g1_line.contains(" X"), "missing X tip coord: {g1_line}");
-        assert!(g1_line.contains(" I"), "missing I tool axis: {g1_line}");
-        assert!(g1_line.contains(" J"), "missing J tool axis: {g1_line}");
-        assert!(g1_line.contains(" K"), "missing K tool axis: {g1_line}");
+        assert!(g1_line.contains(" A"), "missing A axis word: {g1_line}");
+        assert!(g1_line.contains(" C"), "missing C axis word: {g1_line}");
         assert!(g1_line.contains(" F"), "missing F feed: {g1_line}");
-        assert!(!g1_line.contains(" A"), "TCPM should not emit joint A: {g1_line}");
+        assert!(!g1_line.contains(" I"), "type 1 must not emit I/J/K: {g1_line}");
+        assert!(!g1_line.contains(" K"), "type 1 must not emit I/J/K: {g1_line}");
+
+        // Under TCP the programmed coordinate is the tool tip in workpiece
+        // coordinates — X10 as authored, not the joint-space position.
+        assert!(g1_line.contains("X10.000"), "tip coord should be programmed: {g1_line}");
+    }
+
+    /// No I/J/K on rapids either — same mode, same word set.
+    #[test]
+    fn continuous_rapids_use_axis_words_too() {
+        let machine = default_machine();
+        let post = FanucPost;
+        let ax = Unit::new_normalize(Vector3::new(0.2, 0.0, 0.98));
+        let bx = Unit::new_normalize(Vector3::new(-0.2, 0.0, 0.98));
+
+        let mut tp = Toolpath::new(3, OperationType::Finishing, "5ax-rapid");
+        tp.points.push(ToolpathPoint {
+            position: Point3::new(0.0, 0.0, 5.0),
+            orientation: ax,
+            feed_rate: 0.0,
+            move_type: MoveType::Rapid,
+        });
+        tp.points.push(ToolpathPoint {
+            position: Point3::new(10.0, 0.0, 0.0),
+            orientation: bx,
+            feed_rate: 800.0,
+            move_type: MoveType::Linear,
+        });
+        let gcode = post.process_toolpath(&tp, &machine).unwrap()
+            .into_iter().map(|(s, _)| s).collect::<String>();
+        let g0_line = gcode.lines().find(|l| l.contains("G0 ")).unwrap();
+        assert!(!g0_line.contains(" I"), "G00 must not carry tool-axis vectors: {g0_line}");
+        assert!(g0_line.contains(" A"), "G00 should position the rotaries: {g0_line}");
+    }
+
+    /// An orientation the machine cannot reach must abort the post, never
+    /// become a flat A0 C0 move.
+    #[test]
+    fn unreachable_orientation_fails_the_post() {
+        use openmill_core::{KinematicType, RotaryAxis};
+
+        let mut machine = default_machine();
+        machine.axes = KinematicType::TableTable {
+            a_axis: RotaryAxis {
+                axis_vector: Vector3::x_axis(),
+                min_angle: 0.0,
+                max_angle: 5_f64.to_radians(),
+                home_angle: 0.0,
+            },
+            c_axis: RotaryAxis {
+                axis_vector: Vector3::z_axis(),
+                min_angle: (-360_f64).to_radians(),
+                max_angle: (360_f64).to_radians(),
+                home_angle: 0.0,
+            },
+        };
+
+        let tilt = 60_f64.to_radians();
+        let mut tp = Toolpath::new(1, OperationType::Finishing, "too-steep");
+        tp.points.push(ToolpathPoint {
+            position: Point3::origin(),
+            orientation: Unit::new_normalize(Vector3::new(tilt.sin(), 0.0, tilt.cos())),
+            feed_rate: 500.0,
+            move_type: MoveType::Linear,
+        });
+
+        let err = FanucPost.process_toolpath(&tp, &machine)
+            .expect_err("unreachable orientation must abort the post");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("point #0"), "error should name the point: {msg}");
     }
 
     #[test]

@@ -4,13 +4,13 @@
 //! Uses G93 inverse-time mode only for **continuous** 5-axis cutting moves.
 //! Indexed (3+2 / 4+1) passes use G94 feed-per-minute, same as 3-axis G-code.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use openmill_core::{
-    Coolant, MachineConfig, MoveType, Operation, PostConfig, TableTable, Tool, Toolpath,
-    ToolpathPoint, Units,
+    Coolant, JointSolver, MachineConfig, MoveType, Operation, PostConfig, TableTable, Tool,
+    Toolpath, Units,
 };
 
-use crate::feed_rate::{compute_inverse_time_feed_with_kin, joints_for_point};
+use crate::feed_rate::{inverse_time_feed_from_joints, unreachable_msg};
 use crate::traits::{spindle_command_for, PostProcessor};
 
 /// GRBL post-processor.
@@ -40,6 +40,8 @@ impl PostProcessor for GrblPost {
         machine: &MachineConfig,
     ) -> Result<Vec<(String, Option<usize>)>> {
         let tt = TableTable::new(machine.clone())?;
+        // One solver for the whole toolpath keeps A/C continuous across it.
+        let mut solver = JointSolver::new(&tt);
         let mut out = Vec::new();
 
         let indexed = is_indexed_pass(toolpath);
@@ -49,7 +51,8 @@ impl PostProcessor for GrblPost {
         if indexed {
             // Emit the rotary index move before cutting.
             if let Some(first) = toolpath.points.first() {
-                let [_x, _y, _z, a, c] = joints_for_point(&tt, first)?;
+                let [_x, _y, _z, a, c] = solver.clone().solve_point(&tt, first)
+                    .with_context(|| unreachable_msg(&toolpath.name, 0))?;
                 if a.abs() > 1e-3 || c.abs() > 1e-3 {
                     out.push((
                         format!("G0 A{a:.4} C{c:.4} (rotary index)\n"),
@@ -62,10 +65,12 @@ impl PostProcessor for GrblPost {
             out.push(("G93\n".to_string(), None)); // inverse-time
         }
 
-        let mut prev: Option<&ToolpathPoint> = None;
+        let mut prev: Option<[f64; 5]> = None;
 
         for (i, pt) in toolpath.points.iter().enumerate() {
-            let [x, y, z, a, c] = joints_for_point(&tt, pt)?;
+            let joints = solver.solve_point(&tt, pt)
+                .with_context(|| unreachable_msg(&toolpath.name, i))?;
+            let [x, y, z, a, c] = joints;
 
             match pt.move_type {
                 MoveType::Rapid | MoveType::Retract => {
@@ -83,7 +88,9 @@ impl PostProcessor for GrblPost {
                         ));
                     } else {
                         let f = match prev {
-                            Some(from) => compute_inverse_time_feed_with_kin(&tt, from, pt),
+                            Some(from) => {
+                                inverse_time_feed_from_joints(&from, &joints, pt.feed_rate)
+                            }
                             None => pt.feed_rate.max(1.0),
                         };
                         out.push((
@@ -94,7 +101,7 @@ impl PostProcessor for GrblPost {
                 }
             }
 
-            prev = Some(pt);
+            prev = Some(joints);
         }
 
         if !indexed {

@@ -117,6 +117,81 @@ impl ToolShape {
     pub fn is_ball(&self) -> bool {
         matches!(self, ToolShape::BallEnd { .. })
     }
+
+    /// Cutter radius (mm) at axial height `h` above the cutter tip.
+    /// `h = 0` is the cutting tip; `h = flute_length` is the top of the
+    /// flute. Heights past the flute clamp to the flute-top radius —
+    /// the shank above isn't a cutter.
+    ///
+    /// Used both by 5-axis strategies (to determine whether the tool
+    /// body clears the part at each height up the flute) and by the
+    /// voxel-carve shader (to remove only the volume the cutter
+    /// actually sweeps — a chamfer mill near the tip is much thinner
+    /// than at the flute top, and the carve must reflect that).
+    pub fn cutter_radius_at(&self, h: f64) -> f64 {
+        let h = h.max(0.0);
+        match *self {
+            ToolShape::FlatEnd { diameter, .. }
+            | ToolShape::Drill { diameter, .. }
+            | ToolShape::ThreadMill { diameter, .. } => {
+                let r = diameter * 0.5;
+                if h <= self.flute_length() { r } else { r }
+            }
+            ToolShape::BallEnd { diameter, .. } => {
+                let r = diameter * 0.5;
+                if h >= r { r }
+                else {
+                    let dh = r - h;
+                    (r * r - dh * dh).max(0.0).sqrt()
+                }
+            }
+            ToolShape::BullNose { diameter, corner_radius, .. } => {
+                let major_r = diameter * 0.5;
+                let cr = corner_radius.max(0.0);
+                if h >= cr { major_r }
+                else {
+                    // Toroidal corner: radius transitions from
+                    // (major_r - cr) at h=0 to major_r at h=cr.
+                    let dh = cr - h;
+                    let arc = (cr * cr - dh * dh).max(0.0).sqrt();
+                    (major_r - cr + arc).min(major_r)
+                }
+            }
+            ToolShape::ChamferMill { tip_diameter, taper_angle, flute_length, .. } => {
+                let max_r = self.diameter() * 0.5;
+                let r = tip_diameter * 0.5 + h * taper_angle.to_radians().tan();
+                r.clamp(0.0, if h <= flute_length { max_r } else { max_r })
+            }
+            ToolShape::TaperedMill { tip_diameter, taper_angle, flute_length } => {
+                let max_r = self.diameter() * 0.5;
+                let r = tip_diameter * 0.5 + h * taper_angle.to_radians().tan();
+                r.clamp(0.0, if h <= flute_length { max_r } else { max_r })
+            }
+            ToolShape::Lollipop { diameter, neck_diameter, .. } => {
+                let head_r = diameter * 0.5;
+                let neck_r = neck_diameter * 0.5;
+                // Spherical head for h in [0, 2*head_r], neck above.
+                if h <= 2.0 * head_r {
+                    let dh = head_r - h;
+                    (head_r * head_r - dh * dh).max(0.0).sqrt().max(neck_r)
+                } else {
+                    neck_r
+                }
+            }
+            ToolShape::Dovetail { diameter, width, .. } => {
+                // Flares wider at the bottom: at h=0 the flute is
+                // `diameter` wide, narrowing to `width` (the shank-side
+                // diameter) at the top of the corner taper.
+                let bottom_r = diameter * 0.5;
+                let top_r = width * 0.5;
+                let corner = (bottom_r - top_r).abs();
+                if h >= corner { top_r }
+                else {
+                    bottom_r - (bottom_r - top_r) * (h / corner.max(1e-6))
+                }
+            }
+        }
+    }
 }
 
 // ── Coolant ───────────────────────────────────────────────────────────────────
@@ -408,6 +483,42 @@ mod tests {
     fn tool_shape_diameter_accessor() {
         assert_eq!(ToolShape::BallEnd { diameter: 8.0, flute_length: 24.0 }.diameter(), 8.0);
         assert_eq!(ToolShape::BullNose { diameter: 12.0, corner_radius: 1.5, flute_length: 30.0 }.diameter(), 12.0);
+    }
+
+    #[test]
+    fn cutter_radius_at_flat_is_constant() {
+        let s = ToolShape::FlatEnd { diameter: 6.0, flute_length: 20.0 };
+        assert!((s.cutter_radius_at(0.0) - 3.0).abs() < 1e-6);
+        assert!((s.cutter_radius_at(5.0) - 3.0).abs() < 1e-6);
+        assert!((s.cutter_radius_at(20.0) - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cutter_radius_at_ball_is_spherical_then_cylinder() {
+        let s = ToolShape::BallEnd { diameter: 6.0, flute_length: 20.0 };
+        // Tip: radius 0 (sphere bottom).
+        assert!(s.cutter_radius_at(0.0).abs() < 1e-6);
+        // At h = R (3 mm), the ball reaches its widest — radius = R.
+        assert!((s.cutter_radius_at(3.0) - 3.0).abs() < 1e-6);
+        // Above the ball, the shank is a constant cylinder of R.
+        assert!((s.cutter_radius_at(10.0) - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cutter_radius_at_chamfer_grows_with_taper() {
+        // 45° per-side chamfer mill, tip 0.5 mm, ends up 8.5 mm major at h=4.
+        let s = ToolShape::ChamferMill {
+            tip_diameter: 0.5,
+            diameter: 8.5,
+            taper_angle: 45.0,
+            flute_length: 4.0,
+        };
+        // At tip the radius is half the tip diameter.
+        assert!((s.cutter_radius_at(0.0) - 0.25).abs() < 1e-6);
+        // 1 mm up the flute the radius grew by tan(45°) × 1 mm = 1 mm.
+        assert!((s.cutter_radius_at(1.0) - (0.25 + 1.0)).abs() < 1e-6);
+        // Capped at the major radius.
+        assert!((s.cutter_radius_at(10.0) - 4.25).abs() < 1e-6);
     }
 
     #[test]

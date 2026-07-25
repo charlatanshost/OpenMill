@@ -137,6 +137,19 @@ impl OpenMillApp {
                         self.action_export_setup_sheet();
                         ui.close_menu();
                     }
+                    if ui.button("Carved Stock (STL)...")
+                        .on_hover_text(
+                            "Save the current simulated stock as a binary STL.\n\
+                             Mesh comes from the marching-cubes iso-surface, so it's\n\
+                             accurate to the voxel resolution (~0.5 mm at 128³).\n\
+                             Requires Simulation view to have been entered at least\n\
+                             once so the iso-surface has been extracted."
+                        )
+                        .clicked()
+                    {
+                        self.action_export_carved_stock_stl();
+                        ui.close_menu();
+                    }
                 });
 
                 // ── Help ─────────────────────────────────────────────

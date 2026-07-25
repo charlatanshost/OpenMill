@@ -3,7 +3,7 @@ use parry3d::query;
 use parry3d::shape::SharedShape;
 
 use openmill_core::{
-    InverseKinematics, MachineConfig, TableTable, Tool, ToolShape, Toolpath,
+    JointSolver, MachineConfig, TableTable, Tool, ToolShape, Toolpath,
 };
 
 // ── Collision result ─────────────────────────────────────────────────────────
@@ -146,7 +146,15 @@ impl CollisionChecker {
     /// Check every point in a toolpath for collisions.
     ///
     /// Returns `(point_index, collisions)` for each point that collides.
-    /// Uses IK to convert workpiece-frame tool poses to machine-frame poses.
+    ///
+    /// Joints are resolved through [`JointSolver`], the same path the
+    /// post-processors take, so the poses checked here are the ones the G-code
+    /// will actually command. Solving with per-point IK instead would let the
+    /// simulator clear a branch the post never takes.
+    ///
+    /// Points with no reachable joint solution are skipped — they cannot be
+    /// posted at all, and `verify_job` reports them as errors in their own
+    /// right.
     pub fn check_toolpath(
         &self,
         toolpath: &Toolpath,
@@ -159,21 +167,20 @@ impl CollisionChecker {
             Err(_) => return vec![],
         };
 
-        toolpath
+        // Joint selection is stateful, so it runs in order; the collision
+        // queries — the expensive part — still fan out.
+        let mut solver = JointSolver::new(&tt);
+        let joints: Vec<Option<[f64; 5]>> = toolpath
             .points
+            .iter()
+            .map(|pt| solver.solve_point(&tt, pt).ok())
+            .collect();
+
+        joints
             .par_iter()
             .enumerate()
-            .filter_map(|(i, pt)| {
-                // Resolve machine-frame joint positions.
-                let joints = if pt.orientation.z.abs() > 1.0 - 1e-6 {
-                    // Near-vertical: A=0, C=0, machine pos = workpiece pos.
-                    [pt.position.x, pt.position.y, pt.position.z, 0.0, 0.0]
-                } else {
-                    match tt.ik(&pt.position, &pt.orientation) {
-                        Ok(sols) if !sols.is_empty() => sols[0],
-                        _ => return None,
-                    }
-                };
+            .filter_map(|(i, joints)| {
+                let joints = (*joints)?;
 
                 // Tool pose in machine frame: tip at (x,y,z), body along +Z.
                 let pose = Isometry3::from_parts(

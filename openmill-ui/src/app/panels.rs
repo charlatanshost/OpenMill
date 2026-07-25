@@ -174,6 +174,16 @@ impl OpenMillApp {
                             vp.upload_collisions(&rs.device, &[]);
                         }
                         self.sim_collisions.clear();
+                        // Make sure the part-protection SDF is uploaded
+                        // *before* the first carve. The carve compute
+                        // shader samples this SDF and refuses to remove
+                        // voxels inside the finished part — without it
+                        // the cutter would hollow the part as it swept
+                        // past with a long flute. Cheap one-shot on the
+                        // first Simulation entry; cached after that.
+                        if self.model.is_some() && !self.sdf_uploaded {
+                            self.compute_and_upload_sdf();
+                        }
                     }
                     // ── Verify deviation heatmap (Sim view only). ───────
                     ui.add_enabled_ui(self.view_mode == ViewMode::Simulation && self.model.is_some(), |ui| {
@@ -197,6 +207,33 @@ impl OpenMillApp {
                             .speed(0.005).range(0.001..=5.0).suffix(" mm tol"))
                             .on_hover_text("Half-width of the green \"on size\" band.");
                     }
+                    // High-precision SDF toggle. Available even when
+                    // Verify is off, because the carve shader also
+                    // samples the SDF to protect the part volume.
+                    ui.add_enabled_ui(
+                        self.view_mode == ViewMode::Simulation && self.model.is_some(),
+                        |ui| {
+                            let was = self.verify_high_res;
+                            if ui.checkbox(&mut self.verify_high_res, "⚙ Hi-res SDF")
+                                .on_hover_text(
+                                    "Recompute the part SDF at 256³ instead of 128³.\n\
+                                     Roughly 8× slower (~2 s on a hobby part) but\n\
+                                     halves the voxel quantisation — better gouge\n\
+                                     detection and a tighter part-protection envelope\n\
+                                     during simulation."
+                                )
+                                .changed() && self.verify_high_res != was
+                            {
+                                // Resolution changed → invalidate the
+                                // cached SDF + recompute now so the
+                                // next carve sees the new envelope.
+                                self.sdf_uploaded = false;
+                                if self.model.is_some() {
+                                    self.compute_and_upload_sdf();
+                                }
+                            }
+                        },
+                    );
                     ui.add_enabled_ui(self.view_mode == ViewMode::Simulation, |ui| {
                         let was = self.show_iso_surface;
                         if ui.checkbox(&mut self.show_iso_surface, "✦ Smooth")

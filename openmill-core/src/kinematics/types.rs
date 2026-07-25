@@ -6,6 +6,23 @@ use thiserror::Error;
 /// At this threshold A ≈ 0.057° — well inside any practical machine's dead band.
 pub const SINGULARITY_THRESHOLD: f64 = 1e-9;
 
+/// Wrap an angle [rad] into the canonical range (−π, π].
+///
+/// Rotary joint angles have to be compared against travel limits that are
+/// themselves stated in that range, so any angle built by adding π (the
+/// secondary IK branch) must be brought back before the comparison — see
+/// [`crate::kinematics::TableTable::ik`].
+pub fn wrap_to_pi(angle: f64) -> f64 {
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let mut r = angle % two_pi;
+    if r > std::f64::consts::PI {
+        r -= two_pi;
+    } else if r <= -std::f64::consts::PI {
+        r += two_pi;
+    }
+    r
+}
+
 // ── Axis configuration ────────────────────────────────────────────────────────
 
 /// Configuration of a single rotary axis.

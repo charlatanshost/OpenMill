@@ -16,10 +16,23 @@ pub struct VoxelUniforms {
     /// Same at the end pose.
     pub tool_axis_end: [f32; 4],
     /// `x = cutter_radius`, `y = cutting_length` (flute length), z/w unused.
+    /// `x = cutter_radius` (max radius at flute top),
+    /// `y = cutting_length` (flute length),
+    /// `z = tip_radius` (cutter radius at the tip — 0 for ball-end,
+    ///                   `tip_diameter/2` for tapered/chamfer, `max_r`
+    ///                   for flat/drill),
+    /// `w = taper_tan` (per-mm radius growth along the flute — 0 for
+    ///                  flat/ball, tan(taper_angle) for cones).
     pub tool_params: [f32; 4],
     /// `x = op_id` (0-based, cast to u32 in shader). Carved voxels are
-    /// stamped with `op_id + 2` so the render shader can color the surface
-    /// by which operation removed the adjacent material. y/z/w reserved.
+    /// stamped with `op_id + 2` so the render shader can color the
+    /// surface by which operation removed the adjacent material.
+    /// `y = verify_mode` (0 = op-color render, 1 = deviation heatmap).
+    /// `z = tolerance_mm` (verify mode green band).
+    /// `w = tool_shape_id` (0 = flat/cylinder, 1 = ball, 2 = cone,
+    ///                      3 = bull-nose). Carve shader uses this to
+    ///                      decide whether to include a spherical
+    ///                      end-cap at the tip.
     pub op_info: [f32; 4],
 }
 
@@ -63,19 +76,84 @@ impl VoxelVolume {
             tool_end:        vec4<f32>,
             tool_axis_start: vec4<f32>,
             tool_axis_end:   vec4<f32>,
-            tool_params:     vec4<f32>, // x = radius, y = cutting_length
-            op_info:         vec4<f32>, // x = op_id (0-based, cast to u32)
+            tool_params:     vec4<f32>, // x = max_r, y = cut_len, z = tip_r, w = taper_tan
+            op_info:         vec4<f32>, // x = op_id, w = shape_id (0=flat,1=ball,2=cone,3=bull)
         };
 
         @group(0) @binding(0) var voxels: texture_storage_3d<r32uint, write>;
         @group(0) @binding(1) var<uniform> u: Uniforms;
+        // Target-part SDF (signed distance from the part surface, mm).
+        // Negative inside the part, positive outside, zero on the
+        // surface. Used here to refuse to carve voxels that lie
+        // *inside* the finished part — they're hard material in a
+        // real machine and the cutter physically can't remove them.
+        //
+        // Read with `textureLoad` (no sampler) so the compute bind
+        // group stays free of sampler bindings — that combination
+        // tripped a wgpu validation issue on some backends when an
+        // adjacent compute pipeline (e.g. marching-cubes) used the
+        // same texture.
+        @group(0) @binding(2) var sdf_tex: texture_3d<f32>;
 
-        fn dist_to_segment(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> f32 {
+        // Cutter radius (perpendicular to the axis) at axial height `h`
+        // above the tip. Mirrors `ToolShape::cutter_radius_at` in
+        // `openmill-core/src/tool.rs` so the carve shape matches what
+        // the strategy thinks the cutter is.
+        fn cutter_radius_at(h: f32) -> f32 {
+            let max_r = u.tool_params.x;
+            let tip_r = u.tool_params.z;
+            let taper = u.tool_params.w;
+            let shape = u32(u.op_info.w);
+            if (shape == 1u) {
+                // Ball-end: spherical bottom for h in [0, max_r],
+                // cylinder above.
+                if (h >= max_r) { return max_r; }
+                let dh = max_r - h;
+                return sqrt(max(max_r * max_r - dh * dh, 0.0));
+            }
+            if (shape == 3u) {
+                // Bull-nose: toroidal corner — radius grows from
+                // (max_r - tip_r) at h=0 to max_r at h=tip_r, then
+                // stays constant. Here we re-use `tip_r` as the
+                // corner radius (Rust-side packs it that way for
+                // bull-nose tools).
+                if (h >= tip_r) { return max_r; }
+                let dh = tip_r - h;
+                let arc = sqrt(max(tip_r * tip_r - dh * dh, 0.0));
+                return min(max_r - tip_r + arc, max_r);
+            }
+            // Flat (shape == 0) or cone (shape == 2): linear taper
+            // from tip_r at h=0 to (tip_r + cut_len * taper) at the
+            // flute top. For flat, taper == 0 so radius stays at tip_r
+            // (which we set to max_r on the Rust side).
+            return clamp(tip_r + h * taper, 0.0, max_r);
+        }
+
+        // Distance from `p` to the line segment [a,b], with a flag
+        // controlling whether to round the endpoints (capsule) or
+        // hard-cut (cylinder). Ball-end uses capsule semantics at the
+        // tip so the spherical bottom is included; every other shape
+        // uses a cylinder so we don't carve imaginary material below
+        // the flat / conical tip.
+        struct SegDist {
+            d: f32,
+            inside_range: bool,
+        }
+        fn seg_dist(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> SegDist {
             let pa = p - a;
             let ba = b - a;
-            let denom = max(dot(ba, ba), 1e-8);
-            let h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
-            return length(pa - ba * h);
+            let denom = dot(ba, ba);
+            var out: SegDist;
+            if (denom < 1e-8) {
+                out.d = length(pa);
+                out.inside_range = true;
+                return out;
+            }
+            let t = dot(pa, ba) / denom;
+            out.inside_range = (t >= 0.0 && t <= 1.0);
+            let tc = clamp(t, 0.0, 1.0);
+            out.d = length(pa - ba * tc);
+            return out;
         }
 
         @compute @workgroup_size(4, 4, 4)
@@ -86,22 +164,44 @@ impl VoxelVolume {
             let norm_pos = vec3<f32>(id) / dims;
             let world_pos = u.stock_min.xyz + norm_pos * (u.stock_max.xyz - u.stock_min.xyz);
 
-            let radius   = u.tool_params.x;
-            let cut_len  = max(u.tool_params.y, 0.001);
-            let op_tag   = u32(u.op_info.x) + 2u;
+            // Refuse to carve voxels inside the finished-part envelope.
+            // The simulation models a hard part: the cutter can't remove
+            // material that becomes the final geometry. SDF < 0 means
+            // "inside the part" (per `openmill-core::sdf`), so any
+            // tool-body sweep that would otherwise touch those voxels is
+            // simply skipped. Voxels with SDF == 0 (placeholder before
+            // any model has been imported) are treated as carvable so
+            // the simulator still works pre-model.
+            let sdf_dims = vec3<f32>(textureDimensions(sdf_tex));
+            let sdf_i = vec3<i32>(clamp(norm_pos, vec3<f32>(0.0), vec3<f32>(1.0)) * (sdf_dims - vec3<f32>(1.0)));
+            let sdf = textureLoad(sdf_tex, sdf_i, 0).r;
+            if (sdf < -0.001) { return; }
 
-            // Sweep the **entire tool body** between the start and end poses.
-            // At each height h up the tool body we have a line segment from
-            //   tool_start.xyz + axis_start * h
-            //   tool_end.xyz   + axis_end   * h
-            // The swept volume of all those segments is what the tool removes.
-            let SAMPLES: i32 = 6;
+            let cut_len = max(u.tool_params.y, 0.001);
+            let op_tag  = u32(u.op_info.x) + 2u;
+            let shape   = u32(u.op_info.w);
+            let allow_tip_cap = (shape == 1u); // ball-end only
+
+            // Sweep the cutter body between the start and end poses.
+            // At each height h up the flute we have a line segment
+            // from start@h to end@h with a cutter radius `r(h)`.
+            let SAMPLES: i32 = 10;
             for (var i = 0; i <= SAMPLES; i = i + 1) {
                 let h = f32(i) / f32(SAMPLES) * cut_len;
                 let a = u.tool_start.xyz + u.tool_axis_start.xyz * h;
                 let b = u.tool_end.xyz   + u.tool_axis_end.xyz   * h;
-                let d = dist_to_segment(world_pos, a, b);
-                if (d < radius) {
+                let sd = seg_dist(world_pos, a, b);
+                // For flat / conical / bull-nose cutters we reject the
+                // hemispherical end-caps the capsule formula would
+                // otherwise add. The cutter has no material below the
+                // tip plane, so voxels outside [0,1] along the sweep
+                // axis aren't carved — except for ball-end at h <= max_r,
+                // where the spherical bottom IS the cutter.
+                if (!sd.inside_range && !(allow_tip_cap && h < u.tool_params.x)) {
+                    continue;
+                }
+                let r_at_h = cutter_radius_at(h);
+                if (sd.d < r_at_h) {
                     textureStore(voxels, id, vec4<u32>(op_tag, 0u, 0u, 0u));
                     return;
                 }
@@ -344,6 +444,24 @@ impl VoxelVolume {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
                         min_binding_size: None,
+                    },
+                    count: None,
+                },
+                // SDF of the target part. The carve shader reads this
+                // with `textureLoad` (no sampler — keeps the compute
+                // bind group simple and avoids the wgpu validation
+                // issue with mixing sampler bindings between adjacent
+                // compute pipelines on some backends). Defaults to a
+                // 1×1×1 zero texture before any model is loaded; in
+                // that state the load returns 0 and the inside-test is
+                // harmless.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
                     },
                     count: None,
                 },

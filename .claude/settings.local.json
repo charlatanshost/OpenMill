@@ -14,7 +14,9 @@
       "Bash(head -2611 openmill-ui/src/app/mod.rs)",
       "Bash(tail -n +2924 openmill-ui/src/app/mod.rs)",
       "Bash(sed -n '2608,2615p' openmill-ui/src/app/mod.rs)",
-      "Bash(grep -E \"^[a-z_]{3,}$\")"
+      "Bash(grep -E \"^[a-z_]{3,}$\")",
+      "Bash(cargo tree *)",
+      "Bash(findstr -i wgpu)"
     ]
   }
 }

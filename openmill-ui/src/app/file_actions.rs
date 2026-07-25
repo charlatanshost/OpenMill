@@ -129,6 +129,46 @@ impl OpenMillApp {
         }
     }
 
+    /// Snapshot the current voxel-stock iso-surface and save it as
+    /// binary STL. Useful for handing the post-machining stock off to
+    /// a viewer (FreeCAD's Mesh workbench, MeshLab, anything that
+    /// eats STL) without needing OpenMill open.
+    ///
+    /// Triggers a fresh `extract_iso_surface` before the readback so
+    /// the file always reflects the current state of the voxel grid
+    /// — the user doesn't have to remember to toggle Smooth first.
+    pub(super) fn action_export_carved_stock_stl(&mut self) {
+        let (Some(rs), Some(vp)) = (&self.render_state, &mut self.viewport) else {
+            self.log.push("STL export: render state unavailable.".into());
+            return;
+        };
+        // Force an iso-surface refresh so the saved mesh reflects
+        // wherever the user is in the playback.
+        vp.extract_iso_surface(&rs.device, &rs.queue);
+        let verts = vp.download_iso_surface(&rs.device, &rs.queue);
+        if verts.is_empty() {
+            self.log.push(
+                "STL export: no carved geometry yet — enter Simulation view and play the toolpath, then try again."
+                    .into(),
+            );
+            return;
+        }
+        let file = rfd::FileDialog::new()
+            .add_filter("STL mesh (binary)", &["stl"])
+            .set_title("Save Carved Stock as STL")
+            .set_file_name(&format!("{}_stock.stl", self.job.name))
+            .save_file();
+        let Some(path) = file else { return };
+        match crate::stl_export::write_binary_stl(&path, &verts) {
+            Ok(tris) => self.log.push(format!(
+                "Carved stock saved to {} ({tris} triangles, {} kB)",
+                path.display(),
+                std::fs::metadata(&path).map(|m| m.len() / 1024).unwrap_or(0),
+            )),
+            Err(e) => self.log.push(format!("STL export failed: {e}")),
+        }
+    }
+
     /// Save a single-file `.omp` project bundle: zipped job + model.
     pub(super) fn action_save_bundle(&mut self) {
         let file = rfd::FileDialog::new()
@@ -402,7 +442,9 @@ impl OpenMillApp {
                         }
                     }
                     Err(e) => {
-                        self.log.push(format!("Post-process error: {e}"));
+                        // `{e:#}` walks the cause chain, so the operator sees
+                        // both the offending point and why it is unpostable.
+                        self.log.push(format!("Post-process error: {e:#}"));
                         return;
                     }
                 }
@@ -504,7 +546,7 @@ impl OpenMillApp {
             match post.process_toolpath(&posted_tp, &self.job.machine) {
                 Ok(lines) => self.sim_gcode.extend(lines),
                 Err(e) => self.log.push(format!(
-                    "Post-processor error on toolpath {tp_idx} (\"{}\"): {e}",
+                    "Post-processor error on toolpath {tp_idx} (\"{}\"): {e:#}",
                     tp.name
                 )),
             }

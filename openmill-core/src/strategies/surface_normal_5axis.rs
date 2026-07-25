@@ -17,10 +17,11 @@ use super::traits::ToolpathStrategy;
 pub struct SurfaceNormal5Axis;
 
 /// Drive-surface scan pattern.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum DrivePattern {
     /// Parallel raster passes along the surface U parameter.
+    #[default]
     Parallel,
     /// Constant-scallop step-over.
     Scallop,
@@ -46,9 +47,28 @@ pub struct SurfaceNormal5AxisParams {
     /// Scan pattern.
     pub pattern: DrivePattern,
     /// Stock to leave on the part surface [mm]. Each contact point is
-    /// pushed outward along the surface normal by this amount.
+    /// pushed outward along the surface normal by this amount. For a
+    /// surface-following finishing strategy this is effectively the
+    /// wall skin; `wall_stock_mm` can override it explicitly.
     #[serde(default)]
     pub stock_to_leave: f64,
+    /// Optional override for the radial (wall / surface) skin [mm].
+    /// `None` falls back to `stock_to_leave`.
+    #[serde(default)]
+    pub wall_stock_mm: Option<f64>,
+    /// Optional override for the axial (floor) skin [mm]. Reserved
+    /// for parity with the roughing strategies — Surface Normal
+    /// 5-Axis follows the part surface and doesn't have an explicit
+    /// floor of its own.
+    #[serde(default)]
+    pub floor_stock_mm: Option<f64>,
+    /// Reserved for parity with the roughing strategies — a finishing
+    /// strategy following the part surface has no Z floor to cut
+    /// past, so this is ignored at generation time. Kept in the
+    /// params blob so toggling between strategies preserves the
+    /// user's depth-panel state.
+    #[serde(default)]
+    pub break_through_mm: f64,
     #[serde(default)]
     pub direction: crate::strategies::CutDirection,
     #[serde(default)]
@@ -70,6 +90,9 @@ impl Default for SurfaceNormal5AxisParams {
             tolerance: 0.005,
             pattern: DrivePattern::Parallel,
             stock_to_leave: 0.0,
+            wall_stock_mm: None,
+            floor_stock_mm: None,
+            break_through_mm: 0.0,
             direction: crate::strategies::CutDirection::Climb,
             z_range: crate::strategies::ZRange::default(),
             spring_pass: crate::strategies::SpringPass::default(),
@@ -147,7 +170,7 @@ impl SurfaceNormal5Axis {
                     if normal.z < 0.0 { normal = -normal; }
                     
                     let orientation = self.apply_lead_tilt(normal, true, params);
-                    let pos = self.calculate_tool_pos_with_offset(hit_point, normal, tool, tool_r, params.stock_to_leave);
+                    let pos = self.calculate_tool_pos_with_offset(hit_point, normal, tool, tool_r, params.wall_stock_mm.unwrap_or(params.stock_to_leave));
                     
                     pass_points.push(ToolpathPoint {
                         position: pos,
@@ -200,7 +223,7 @@ impl SurfaceNormal5Axis {
                 if normal.z < 0.0 { normal = -normal; }
                 
                 let orientation = self.apply_lead_tilt(normal, true, params);
-                let pos = self.calculate_tool_pos_with_offset(hit_point, normal, tool, tool_r, params.stock_to_leave);
+                let pos = self.calculate_tool_pos_with_offset(hit_point, normal, tool, tool_r, params.wall_stock_mm.unwrap_or(params.stock_to_leave));
                 
                 pass_points.push(ToolpathPoint {
                     position: pos,
@@ -263,7 +286,7 @@ impl SurfaceNormal5Axis {
                     if normal.z < 0.0 { normal = -normal; }
 
                     let tool_orientation = self.apply_lead_tilt(normal, forward, params);
-                    let pos = self.calculate_tool_pos_with_offset(hit_point, normal, tool, tool_r, params.stock_to_leave);
+                    let pos = self.calculate_tool_pos_with_offset(hit_point, normal, tool, tool_r, params.wall_stock_mm.unwrap_or(params.stock_to_leave));
 
                     pass_points.push(ToolpathPoint {
                         position: pos,
@@ -334,7 +357,7 @@ impl SurfaceNormal5Axis {
                     if normal.dot(&dir) < 0.0 { normal = -normal; }
                     
                     let tool_orientation = self.apply_lead_tilt(normal, forward, params);
-                    let pos = self.calculate_tool_pos_with_offset(hit_point, normal, tool, tool_r, params.stock_to_leave);
+                    let pos = self.calculate_tool_pos_with_offset(hit_point, normal, tool, tool_r, params.wall_stock_mm.unwrap_or(params.stock_to_leave));
 
                     pass_points.push(ToolpathPoint {
                         position: pos,

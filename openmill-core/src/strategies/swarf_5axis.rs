@@ -1,5 +1,5 @@
 use anyhow::Result;
-use parry3d::query::{Ray, RayCast};
+use parry3d::query::RayCast;
 use serde::{Deserialize, Serialize};
 
 use crate::kinematics::MachineConfig;
@@ -13,6 +13,16 @@ use super::traits::ToolpathStrategy;
 ///
 /// The side face (flank) of the cutter is held tangent to a ruled surface.
 /// Ideal for blades, turbine vanes, and near-vertical ruled walls.
+///
+/// # Limits of the current ruling extraction
+///
+/// Rulings are found by casting rays inward from a circle centred on the
+/// model's bounding box, one per degree. That only reaches surfaces visible
+/// from the centre, so the strategy is limited to **star-convex** walls: a
+/// re-entrant pocket, an undercut, or an internal boss shadows itself and its
+/// rulings are simply missed (never mis-cut — the raycast returns nothing and
+/// the ruling is skipped). Driving swarf from explicit surface geometry rather
+/// than a radial scan would lift the restriction.
 pub struct Swarf5Axis;
 
 /// Tuning parameters for [`Swarf5Axis`].
@@ -43,6 +53,40 @@ impl Default for Swarf5AxisParams {
             overhang_compensation: false,
         }
     }
+}
+
+/// Direction to offset a flank-contact point by the tool radius.
+///
+/// * `hit_normal` — surface normal reported by the raycast, of arbitrary sign.
+/// * `outward` — direction from the scan centre toward the ray origin; the
+///   true outward normal must point back this way, which is how the sign
+///   ambiguity in `hit_normal` is resolved. Getting this wrong offsets the
+///   cutter *into* the wall.
+/// * `ruling` — unit tool-axis / ruling direction.
+///
+/// Returns `None` when the face is perpendicular to the ruling (a floor or a
+/// roof, not a wall), where no flank contact exists and the projection would
+/// otherwise normalize a zero vector into NaNs.
+fn flank_offset_dir(
+    hit_normal: &nalgebra::Vector3<f32>,
+    outward: &nalgebra::Vector3<f64>,
+    ruling: &nalgebra::Vector3<f64>,
+) -> Option<nalgebra::Vector3<f64>> {
+    let mut n = nalgebra::Vector3::new(
+        hit_normal.x as f64,
+        hit_normal.y as f64,
+        hit_normal.z as f64,
+    );
+    if n.dot(outward) < 0.0 {
+        n = -n; // flip to the outward-facing side
+    }
+    // Strip the component along the ruling: what remains is the in-plane
+    // direction the cutter radius spans.
+    let perp = n - ruling * n.dot(ruling);
+    if perp.norm() < 1e-9 {
+        return None;
+    }
+    Some(perp.normalize())
 }
 
 impl ToolpathStrategy for Swarf5Axis {
@@ -94,14 +138,35 @@ impl ToolpathStrategy for Swarf5Axis {
             ) {
                 let p_top = ray_top.point_at(hit_top.time_of_impact).cast::<f64>();
                 let p_bot = ray_bot.point_at(hit_bot.time_of_impact).cast::<f64>();
-                
-                // Normal for offset (horizontal only for flank contact)
-                let n_top = Vector3::new(hit_top.normal.x as f64, hit_top.normal.y as f64, 0.0).normalize();
-                let n_bot = Vector3::new(hit_bot.normal.x as f64, hit_bot.normal.y as f64, 0.0).normalize();
-                
+
+                // The ruling direction is also the tool axis for this station.
+                let ruling = p_top - p_bot;
+                if ruling.norm() < 1e-9 {
+                    continue; // degenerate — top and bottom hits coincide
+                }
+                let u = ruling.normalize();
+
+                // Offset each end by the tool radius to put the *flank* on the
+                // wall. The offset must run along the surface normal with the
+                // ruling component removed, so it is perpendicular to the tool
+                // axis — that perpendicular distance is what the cutter radius
+                // actually spans.
+                //
+                // Flattening the normal into the XY plane instead is only
+                // equivalent for a perfectly vertical wall. On a tapered ruled
+                // surface the flattened direction is too long by 1/sin(tilt),
+                // so the wall is systematically over- or under-cut by an error
+                // that grows with the tilt.
+                let (Some(n_top), Some(n_bot)) = (
+                    flank_offset_dir(&hit_top.normal, &dir, &u),
+                    flank_offset_dir(&hit_bot.normal, &dir, &u),
+                ) else {
+                    continue; // face is perpendicular to the ruling — not a wall
+                };
+
                 let contact_top = p_top + n_top * tool_r;
                 let contact_bot = p_bot + n_bot * tool_r;
-                
+
                 rulings.push((contact_top, contact_bot));
             }
         }
@@ -216,6 +281,70 @@ mod tests {
                 margin: nalgebra::Vector3::new(2.0, 2.0, 2.0),
             },
         )
+    }
+
+    /// A tapered wall must be offset along the true (3D) normal.
+    ///
+    /// Regression: the offset direction used to have its Z zeroed, which is
+    /// only correct for a vertical wall. On a wall leaning by θ the flattened
+    /// direction is longer than the real perpendicular by 1/cos θ, so the
+    /// cutter was pushed too far out — an undercut that grows with the tilt.
+    #[test]
+    fn tapered_wall_offsets_along_true_normal() {
+        use nalgebra::Vector3;
+
+        // Wall leaning 30° from vertical, running along +Y; outward is +X.
+        // Ruling (tool axis) = (sin30, 0, cos30), outward normal = (cos30, 0, −sin30).
+        let t = 30_f64.to_radians();
+        let ruling = Vector3::new(t.sin(), 0.0, t.cos());
+        let normal = nalgebra::Vector3::new(t.cos() as f32, 0.0, -t.sin() as f32);
+        let outward = Vector3::new(1.0, 0.0, 0.0);
+
+        let d = flank_offset_dir(&normal, &outward, &ruling).unwrap();
+
+        // Exactly the surface normal, and exactly perpendicular to the axis.
+        assert!((d.x - t.cos()).abs() < 1e-12, "x = {}", d.x);
+        assert!((d.z + t.sin()).abs() < 1e-12, "z = {}", d.z);
+        assert!(d.dot(&ruling).abs() < 1e-12, "offset must be ⊥ to the tool axis");
+
+        // The old flattened direction was (1, 0, 0): out by cos30 ≈ 0.866 in
+        // the wall-normal direction, i.e. 13% of the tool radius.
+        let flattened = Vector3::new(1.0, 0.0, 0.0);
+        assert!(
+            (flattened.dot(&d) - 1.0).abs() > 0.1,
+            "flattening should differ measurably on a 30° wall"
+        );
+    }
+
+    /// A vertical wall is the case flattening got right — behaviour there is
+    /// unchanged.
+    #[test]
+    fn vertical_wall_offset_matches_flattened_normal() {
+        use nalgebra::Vector3;
+        let ruling = Vector3::new(0.0, 0.0, 1.0);
+        let normal = nalgebra::Vector3::new(1.0f32, 0.0, 0.0);
+        let d = flank_offset_dir(&normal, &Vector3::new(1.0, 0.0, 0.0), &ruling).unwrap();
+        assert!((d - Vector3::new(1.0, 0.0, 0.0)).norm() < 1e-12);
+    }
+
+    /// An inward-facing normal is flipped rather than trusted — otherwise the
+    /// tool is offset into the part by a full radius.
+    #[test]
+    fn inward_facing_normal_is_flipped_outward() {
+        use nalgebra::Vector3;
+        let ruling = Vector3::new(0.0, 0.0, 1.0);
+        let inward = nalgebra::Vector3::new(-1.0f32, 0.0, 0.0);
+        let d = flank_offset_dir(&inward, &Vector3::new(1.0, 0.0, 0.0), &ruling).unwrap();
+        assert!(d.x > 0.0, "offset must point away from the part, got {d:?}");
+    }
+
+    /// A floor has no flank contact and is skipped, not turned into NaNs.
+    #[test]
+    fn face_perpendicular_to_ruling_is_skipped() {
+        use nalgebra::Vector3;
+        let ruling = Vector3::new(0.0, 0.0, 1.0);
+        let floor = nalgebra::Vector3::new(0.0f32, 0.0, 1.0);
+        assert!(flank_offset_dir(&floor, &Vector3::new(0.0, 0.0, 1.0), &ruling).is_none());
     }
 
     #[test]

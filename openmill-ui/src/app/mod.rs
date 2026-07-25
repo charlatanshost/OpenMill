@@ -35,6 +35,7 @@ const STRATEGIES: &[&str] = &[
     "5-Axis Drilling",
     "Tapping",
     "Thread Milling",
+    "Simultaneous 4-Axis",
     "Simultaneous 5-Axis Roughing",
 ];
 
@@ -68,6 +69,14 @@ pub struct OpenMillApp {
     sim_show_full_path: bool,
     sim_op_idx: Option<usize>,
     sim_collisions: Vec<nalgebra::Point3<f32>>,
+    /// State of the per-frame voxel fast-forward. When the user
+    /// switches to operation `target_op` we have to replay every
+    /// prior op's carving onto a fresh voxel grid; doing all of it in
+    /// one frame freezes the UI on heavy multi-orientation jobs (12+
+    /// toolpaths × hundreds of points). Instead we record where we
+    /// are in the replay and process a small budget of carves per
+    /// frame — see `process_voxel_replay`.
+    pending_voxel_replay: Option<PendingVoxelReplay>,
 
     /// Current 3D viewport mode. `Plan` shows the original part mesh for path
     /// setup; `Simulation` hides the mesh and shows the carved voxel stock so
@@ -99,6 +108,12 @@ pub struct OpenMillApp {
     /// computed lazily the first time the toggle flips on, then cached.
     verify_mode: bool,
     verify_tolerance_mm: f32,
+    /// SDF resolution mode. `false` → 128³ (fast, ~250 ms compute, voxel
+    /// quantisation ~0.5 mm on a 60 mm part). `true` → 256³ (8× slower,
+    /// quantisation ~0.25 mm). Flipping the flag invalidates the
+    /// cached SDF so the next Verify / Simulation entry recomputes at
+    /// the new resolution.
+    verify_high_res: bool,
 
     /// Render the simulated stock as a marching-cubes iso-surface
     /// (smooth lit mesh) instead of ray-marching the voxel volume.
@@ -140,6 +155,27 @@ pub enum AppTab {
     Machine,
     Tools,
 }
+
+/// Cursor through the voxel-carve replay that follows an
+/// op-selection change in Simulation view. The replay walks
+/// `toolpaths[0..target_op]` in order, calling `carve_voxel` for
+/// every non-rapid point pair. To avoid blocking the UI when the
+/// previous op is a 12-pass Multi-Axis Roughing job (~10 000 carve
+/// dispatches), we process at most [`VOXEL_REPLAY_BUDGET_PER_FRAME`]
+/// carves per frame and request a repaint until the cursors reach
+/// `target_op`.
+#[derive(Debug, Clone, Copy)]
+pub struct PendingVoxelReplay {
+    pub target_op: usize,
+    pub cur_op: usize,
+    pub cur_tp: usize,
+    pub cur_pt: usize,
+}
+
+/// How many GPU carve dispatches we permit per frame while
+/// fast-forwarding the voxel grid through prior operations.
+/// 256 keeps the UI ≥ 30 fps on a typical desktop GPU.
+const VOXEL_REPLAY_BUDGET_PER_FRAME: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
@@ -315,6 +351,7 @@ impl OpenMillApp {
             sim_show_full_path: false,
             sim_op_idx: None,
             sim_collisions: Vec::new(),
+            pending_voxel_replay: None,
             view_mode: ViewMode::Plan,
             stock_units: StockUnits::Mm,
             features: Vec::new(),
@@ -322,6 +359,7 @@ impl OpenMillApp {
             show_envelope: false,
             verify_mode: false,
             verify_tolerance_mm: 0.05,
+            verify_high_res: false,
             show_iso_surface: false,
             sdf_uploaded: false,
             active_tab: AppTab::Manufacturing,
@@ -461,62 +499,39 @@ impl eframe::App for OpenMillApp {
         }
         self.sim_prev_progress = self.sim_progress;
 
-        // If we switched operations or need to catch up the stock state.
-        // Only do this work in Simulation mode — Plan mode never touches the
-        // voxel volume.
+        // If we switched operations or need to catch up the stock
+        // state. Only relevant in Simulation mode — Plan mode never
+        // touches the voxel volume.
         if self.view_mode == ViewMode::Simulation {
-        if let Some(target_op_idx) = self.selected_op {
-            if self.sim_op_idx != Some(target_op_idx) {
-                if let (Some(rs), Some(vp)) = (&self.render_state, &mut self.viewport) {
-                    // Reset to initial stock
-                    vp.reset_voxel(&rs.queue);
-                    
-                    // Fast-forward all PREVIOUS operations
-                    for prev_idx in 0..target_op_idx {
-                        if prev_idx < self.toolpaths.len() {
-                            for tp in &self.toolpaths[prev_idx] {
-                                if let Some(tool) = self.job.tools.iter().find(|t| t.id == tp.tool_id) {
-                                    for i in 0..tp.points.len().saturating_sub(1) {
-                                        let pt1 = &tp.points[i];
-                                        let pt2 = &tp.points[i+1];
-                                        
-                                        // Skip rapid moves for stock removal (unless user wants to see gouges)
-                                        if pt2.move_type == MoveType::Rapid { continue; }
-
-                                        let pos1 = pt1.position.cast::<f32>();
-                                        let pos2 = pt2.position.cast::<f32>();
-                                        let orient1 = pt1.orientation.into_inner().cast::<f32>();
-                                        let orient2 = pt2.orientation.into_inner().cast::<f32>();
-
-                                        let rot1 = nalgebra::UnitQuaternion::rotation_between(&nalgebra::Vector3::z(), &orient1)
-                                            .unwrap_or(nalgebra::UnitQuaternion::identity());
-                                        let rot2 = nalgebra::UnitQuaternion::rotation_between(&nalgebra::Vector3::z(), &orient2)
-                                            .unwrap_or(nalgebra::UnitQuaternion::identity());
-
-                                        let pose1 = nalgebra::Isometry3::from_parts(pos1.into(), rot1);
-                                        let pose2 = nalgebra::Isometry3::from_parts(pos2.into(), rot2);
-
-                                        vp.carve_voxel(&rs.device, &rs.queue, &pose1, &pose2, tool, prev_idx as u32);
-                                    }
-                                }
-                            }
-                        }
+            // ── Initiate a replay when the selected op changes. ──
+            if let Some(target_op_idx) = self.selected_op {
+                let needs_replay = self.sim_op_idx != Some(target_op_idx)
+                    && self
+                        .pending_voxel_replay
+                        .map(|r| r.target_op != target_op_idx)
+                        .unwrap_or(true);
+                if needs_replay {
+                    if let (Some(rs), Some(vp)) =
+                        (&self.render_state, &mut self.viewport)
+                    {
+                        vp.reset_voxel(&rs.queue);
+                        vp.upload_collisions(&rs.device, &[]);
                     }
-                    self.sim_op_idx = Some(target_op_idx);
                     self.sim_progress = 0.0;
                     self.sim_prev_progress = 0.0;
                     self.sim_collisions.clear();
-                    vp.upload_collisions(&rs.device, &[]);
-                    // Voxel grid was replayed from scratch — refresh
-                    // the iso-surface mesh once so Smooth view picks up
-                    // the new stock state on the next frame.
-                    if self.show_iso_surface {
-                        vp.extract_iso_surface(&rs.device, &rs.queue);
-                    }
+                    self.pending_voxel_replay = Some(PendingVoxelReplay {
+                        target_op: target_op_idx,
+                        cur_op: 0,
+                        cur_tp: 0,
+                        cur_pt: 0,
+                    });
                 }
             }
+
+            // ── Process up to BUDGET carves of the pending replay. ──
+            self.process_voxel_replay(ctx);
         }
-        } // end if Simulation view
 
         let sim_tool_data = if self.sim_progress > 0.0 || self.sim_playing {
             self.get_sim_tool_pose()
@@ -688,6 +703,105 @@ impl OpenMillApp {
         }
     }
 
+    /// Drain up to [`VOXEL_REPLAY_BUDGET_PER_FRAME`] carves of the
+    /// pending replay queue, then either finalise (cursor reached
+    /// `target_op`) or request a repaint so the next frame can pick
+    /// up where we left off. No-op when there's nothing pending.
+    fn process_voxel_replay(&mut self, ctx: &egui::Context) {
+        let Some(mut pending) = self.pending_voxel_replay.take() else {
+            return;
+        };
+        let target = pending.target_op;
+        let Some(rs) = self.render_state.as_ref() else {
+            // Render state missing — can't carve. Drop the pending
+            // job so we don't loop forever.
+            return;
+        };
+        let Some(vp) = self.viewport.as_mut() else {
+            return;
+        };
+
+        let mut budget = VOXEL_REPLAY_BUDGET_PER_FRAME;
+        while budget > 0 && pending.cur_op < target {
+            // Skip ops that have no toolpath yet.
+            if pending.cur_op >= self.toolpaths.len() {
+                pending.cur_op += 1;
+                pending.cur_tp = 0;
+                pending.cur_pt = 0;
+                continue;
+            }
+            let paths = &self.toolpaths[pending.cur_op];
+            if pending.cur_tp >= paths.len() {
+                pending.cur_op += 1;
+                pending.cur_tp = 0;
+                pending.cur_pt = 0;
+                continue;
+            }
+            let tp = &paths[pending.cur_tp];
+            if pending.cur_pt + 1 >= tp.points.len() {
+                pending.cur_tp += 1;
+                pending.cur_pt = 0;
+                continue;
+            }
+
+            // Look up the tool — early-out if missing.
+            let Some(tool) = self.job.tools.iter().find(|t| t.id == tp.tool_id)
+            else {
+                pending.cur_tp += 1;
+                pending.cur_pt = 0;
+                continue;
+            };
+
+            let pt1 = &tp.points[pending.cur_pt];
+            let pt2 = &tp.points[pending.cur_pt + 1];
+            pending.cur_pt += 1;
+
+            // Skip rapid moves — they don't remove material.
+            if pt2.move_type == MoveType::Rapid {
+                continue;
+            }
+
+            let pos1 = pt1.position.cast::<f32>();
+            let pos2 = pt2.position.cast::<f32>();
+            let orient1 = pt1.orientation.into_inner().cast::<f32>();
+            let orient2 = pt2.orientation.into_inner().cast::<f32>();
+            let rot1 = nalgebra::UnitQuaternion::rotation_between(
+                &nalgebra::Vector3::z(),
+                &orient1,
+            )
+            .unwrap_or(nalgebra::UnitQuaternion::identity());
+            let rot2 = nalgebra::UnitQuaternion::rotation_between(
+                &nalgebra::Vector3::z(),
+                &orient2,
+            )
+            .unwrap_or(nalgebra::UnitQuaternion::identity());
+            let pose1 = nalgebra::Isometry3::from_parts(pos1.into(), rot1);
+            let pose2 = nalgebra::Isometry3::from_parts(pos2.into(), rot2);
+            vp.carve_voxel(
+                &rs.device,
+                &rs.queue,
+                &pose1,
+                &pose2,
+                tool,
+                pending.cur_op as u32,
+            );
+            budget -= 1;
+        }
+
+        if pending.cur_op >= target {
+            // Replay finished — promote sim_op_idx and refresh the
+            // iso-surface once if Smooth is on.
+            self.sim_op_idx = Some(target);
+            if self.show_iso_surface {
+                vp.extract_iso_surface(&rs.device, &rs.queue);
+            }
+        } else {
+            // Still work to do — come back next frame.
+            self.pending_voxel_replay = Some(pending);
+            ctx.request_repaint();
+        }
+    }
+
     /// Re-extract the iso-surface from the current voxel state. Called
     /// from the UI when the user toggles Smooth on, and from the update
     /// loop whenever the voxel volume has been carved.
@@ -716,7 +830,14 @@ impl OpenMillApp {
         // carved stock surface (what the shader will sample) lives inside
         // the stock volume, including the margin around the part.
         let aabb = model.stock_aabb();
-        let res = openmill_core::sdf::DEFAULT_RESOLUTION;
+        // 128³ by default (~250 ms on a typical hobby part); the user
+        // can flip to 256³ for sub-quarter-mm deviation resolution at
+        // the cost of ~2 s compute and 64 MB GPU texture.
+        let res: [u32; 3] = if self.verify_high_res {
+            [256, 256, 256]
+        } else {
+            openmill_core::sdf::DEFAULT_RESOLUTION
+        };
         self.log.push(format!(
             "Verify: computing SDF at {}×{}×{}…",
             res[0], res[1], res[2],

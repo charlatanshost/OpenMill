@@ -45,7 +45,9 @@ use nalgebra::{Isometry3, Matrix3, Point3, Rotation3, Translation3, Unit, Vector
 
 use super::{
     traits::{ForwardKinematics, InverseKinematics},
-    types::{IkError, KinematicType, MachineConfig, RotaryAxis, SINGULARITY_THRESHOLD},
+    types::{
+        wrap_to_pi, IkError, KinematicType, MachineConfig, RotaryAxis, SINGULARITY_THRESHOLD,
+    },
 };
 
 // ── TableTable ────────────────────────────────────────────────────────────────
@@ -76,6 +78,68 @@ impl TableTable {
         match &self.config.axes {
             KinematicType::TableTable { c_axis, .. } => c_axis,
         }
+    }
+
+    /// Borrow the machine configuration.
+    pub fn config(&self) -> &MachineConfig {
+        &self.config
+    }
+
+    /// A-axis travel limits `(min, max)` [radians].
+    pub fn a_limits(&self) -> (f64, f64) {
+        let a = self.a_axis();
+        (a.min_angle, a.max_angle)
+    }
+
+    /// C-axis travel limits `(min, max)` [radians].  Either bound may be
+    /// non-finite, which marks the axis as continuous (no limit).
+    pub fn c_limits(&self) -> (f64, f64) {
+        let c = self.c_axis();
+        (c.min_angle, c.max_angle)
+    }
+
+    /// Home / preferred rotary position `(A, C)` [degrees].
+    ///
+    /// Used as the reference pose when a joint-space path has no predecessor
+    /// to stay continuous with.
+    pub fn home_joints_deg(&self) -> (f64, f64) {
+        (
+            self.a_axis().home_angle.to_degrees(),
+            self.c_axis().home_angle.to_degrees(),
+        )
+    }
+
+    /// Is `a_rad` inside the A-axis travel limits?
+    pub fn a_in_limits(&self, a_rad: f64) -> bool {
+        let (lo, hi) = self.a_limits();
+        a_rad >= lo && a_rad <= hi
+    }
+
+    /// Is `c_rad` inside the C-axis travel limits?  Always `true` for a
+    /// continuous C axis (non-finite limits).
+    pub fn c_in_limits(&self, c_rad: f64) -> bool {
+        let (lo, hi) = self.c_limits();
+        if !lo.is_finite() || !hi.is_finite() {
+            return true;
+        }
+        c_rad >= lo && c_rad <= hi
+    }
+
+    /// Machine-frame linear axis position for a tool tip held at a given
+    /// rotary pair.
+    ///
+    /// ```text
+    /// p_machine = Rx(A) · Rz(C) · (p_workpiece − pivot) + pivot
+    /// ```
+    ///
+    /// This is the *only* position that has to fit inside the machine's linear
+    /// travel limits — the workpiece-frame coordinate does not, since the
+    /// trunnion swings the part away from the program origin as A grows.
+    pub fn linear_axes(&self, tool_tip: &Point3<f64>, a_deg: f64, c_deg: f64) -> [f64; 3] {
+        let pivot = self.config.pivot_offset;
+        let r = Self::rotation(a_deg.to_radians(), c_deg.to_radians());
+        let p = r * (tool_tip.coords - pivot) + pivot;
+        [p.x, p.y, p.z]
     }
 
     /// Build the combined rotation matrix R = Rx(a) · Rz(c).
@@ -160,9 +224,14 @@ impl InverseKinematics for TableTable {
         let a1 = f64::acos(dz.clamp(-1.0, 1.0));
         let c1 = dx.atan2(dy); // atan2(dx, dy): angle from +Y toward +X
 
-        // Secondary solution: A₂ = −A₁, C₂ = C₁ + π
+        // Secondary solution: A₂ = −A₁, C₂ = C₁ + π.
+        //
+        // C₁ + π can reach ~2π, so it is wrapped back into (−π, π] before the
+        // limit test below.  Without the wrap a machine configured for a
+        // ±180° C axis rejects perfectly valid secondary solutions purely
+        // because of how the angle happens to be written.
         let a2 = -a1;
-        let c2 = c1 + PI;
+        let c2 = wrap_to_pi(c1 + PI);
 
         let a_axis = self.a_axis();
         let c_axis = self.c_axis();

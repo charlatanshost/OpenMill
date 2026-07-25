@@ -25,6 +25,24 @@ pub struct GeodesicParams {
     pub feed_rate: f64,
     /// Surface chord tolerance [mm].
     pub tolerance: f64,
+    /// Stock to leave on the part surface [mm]. Pushes each contact
+    /// point outward along the surface normal by this amount.
+    /// Defaults to `wall_stock_mm` if that's set; otherwise 0.
+    #[serde(default)]
+    pub stock_to_leave: f64,
+    /// Optional override for the radial (wall) skin [mm]. `None`
+    /// falls back to `stock_to_leave`.
+    #[serde(default)]
+    pub wall_stock_mm: Option<f64>,
+    /// Optional override for the axial (floor) skin [mm]. Reserved
+    /// for parity with the roughing strategies — Geodesic follows the
+    /// part surface and has no explicit floor.
+    #[serde(default)]
+    pub floor_stock_mm: Option<f64>,
+    /// Reserved for parity with the roughing strategies. Ignored at
+    /// generation time.
+    #[serde(default)]
+    pub break_through_mm: f64,
     #[serde(default)]
     pub direction: crate::strategies::CutDirection,
     #[serde(default)]
@@ -43,6 +61,10 @@ impl Default for GeodesicParams {
             step_over: 0.5,
             feed_rate: 400.0,
             tolerance: 0.01,
+            stock_to_leave: 0.0,
+            wall_stock_mm: None,
+            floor_stock_mm: None,
+            break_through_mm: 0.0,
             direction: crate::strategies::CutDirection::Climb,
             z_range: crate::strategies::ZRange::default(),
             spring_pass: crate::strategies::SpringPass::default(),
@@ -110,15 +132,24 @@ impl ToolpathStrategy for GeodesicParallel {
                     let mut normal = Vector3::new(inter.normal.x as f64, inter.normal.y as f64, inter.normal.z as f64);
                     if normal.z < 0.0 { normal = -normal; }
 
-                    let pos = if tool.shape.is_ball() {
-                        Point3::new(
-                            hit_point.x as f64 + normal.x * tool_r,
-                            hit_point.y as f64 + normal.y * tool_r,
-                            hit_point.z as f64 + normal.z * tool_r,
-                        )
+                    // Wall skin pushes the contact point outward
+                    // along the surface normal so the cutter clears
+                    // the part by the configured amount. For ball
+                    // tools we also add tool_r so the *centre* of the
+                    // ball sits at `tool_r + wall_skin` from the
+                    // surface (i.e. the cutting edge just touches).
+                    let wall_skin = params.wall_stock_mm
+                        .unwrap_or(params.stock_to_leave).max(0.0);
+                    let offset = if tool.shape.is_ball() {
+                        tool_r + wall_skin
                     } else {
-                        hit_point.cast::<f64>()
+                        wall_skin
                     };
+                    let pos = Point3::new(
+                        hit_point.x as f64 + normal.x * offset,
+                        hit_point.y as f64 + normal.y * offset,
+                        hit_point.z as f64 + normal.z * offset,
+                    );
 
                     pass_points.push(ToolpathPoint {
                         position: pos,

@@ -1,21 +1,27 @@
 use anyhow::Result;
-use nalgebra::{Point3, Rotation3, Unit, Vector3};
-use parry3d::query::{Ray, RayCast};
 use serde::{Deserialize, Serialize};
 
-use crate::kinematics::MachineConfig;
+use crate::kinematics::{KinematicType, MachineConfig};
 use crate::model::WorkpieceModel;
 use crate::tool::Tool;
-use crate::toolpath::{MoveType, OperationType, Toolpath, ToolpathPoint};
+use crate::toolpath::{OperationType, Toolpath};
 
 use super::traits::ToolpathStrategy;
 
-/// Simultaneous 5-axis roughing strategy.
+/// Multi-orientation 5-axis roughing.
 ///
-/// This strategy performs stock-aware layered roughing. For each point in the
-/// raster, it raycasts to the underlying part surface to determine the local
-/// surface normal, then tilts the tool axis to align with that normal (with
-/// optional lead/tilt offsets).
+/// Samples (A, C) at a grid spanning the machine's actual rotary travel
+/// limits and runs a 3+2-style indexed raster at each sample. The
+/// result is one [`Toolpath`] per orientation, so all together the
+/// passes cover the part envelope from every direction the machine
+/// can reach — undercuts, side pockets, back faces, etc. that a
+/// top-down-only raster would miss.
+///
+/// This is **not** simultaneous in the "rotary moves during a cut"
+/// sense — every cut keeps a constant tool axis. The "simultaneous"
+/// label means the machine uses all five of its axes across the
+/// program. For true rotary-blended sweeps use Surface Normal 5-Axis
+/// (finishing) or Swarf 5-Axis instead.
 pub struct MultiAxisRoughing;
 
 /// Tuning parameters for [`MultiAxisRoughing`].
@@ -27,16 +33,42 @@ pub struct MultiAxisRoughingParams {
     pub step_over: f64,
     /// Cutting feed rate [mm/min].
     pub feed_rate: f64,
-    /// Stock to leave on the part surface [mm].
+    /// Stock to leave on the part surface [mm]. Default for both
+    /// floor and wall skin unless overridden.
     #[serde(default)]
     pub stock_to_leave: f64,
+    /// Optional override for the axial (Z floor) skin [mm].
+    #[serde(default)]
+    pub floor_stock_mm: Option<f64>,
+    /// Optional override for the radial (wall) skin [mm]. Reserved
+    /// for parity with other strategies — the raster doesn't detect
+    /// walls explicitly yet.
+    #[serde(default)]
+    pub wall_stock_mm: Option<f64>,
+    /// Cut past the bottom of the part by this much [mm].
+    #[serde(default)]
+    pub break_through_mm: f64,
     /// Maximum allowed tilt angle from vertical [+Z] in degrees.
-    /// Prevents excessive machine rotation in steep areas.
+    /// **Currently advisory** — kept for forward-compat / old job
+    /// files. The multi-orientation rewrite samples (A, C) directly
+    /// from the machine's travel limits and doesn't use this cap.
     #[serde(default = "default_max_tilt")]
     pub max_tilt_deg: f64,
-    /// Lead angle (tilt in direction of motion) [degrees].
+    /// Lead angle [degrees]. **Currently advisory** (see note above).
     #[serde(default)]
     pub lead_angle: f64,
+    /// Number of evenly-spaced A-axis samples across the machine's
+    /// A travel range. `1` rough-from-a-single-angle (the midpoint of
+    /// the range); higher values produce more orientations and
+    /// longer cycle times.
+    #[serde(default = "default_a_steps")]
+    pub a_steps: usize,
+    /// Number of evenly-spaced C-axis samples across the machine's
+    /// C travel range. For a continuous-C trunnion `c_steps = 4`
+    /// gives top + 3 cardinal sides per A; for a limited-C machine
+    /// pick a value that suits the actual travel.
+    #[serde(default = "default_c_steps")]
+    pub c_steps: usize,
     #[serde(default)]
     pub direction: crate::strategies::CutDirection,
     #[serde(default)]
@@ -49,6 +81,21 @@ fn default_max_tilt() -> f64 {
     45.0
 }
 
+fn default_a_steps() -> usize {
+    // 2 = one tilt sample at each end of the machine's A travel.
+    // Keeps the default workload manageable (a_steps × c_steps total
+    // toolpaths) — pros can dial it up once they've sized the job.
+    2
+}
+
+fn default_c_steps() -> usize {
+    // 3 = three C rotations evenly spaced across the machine's
+    // travel. For a full-circle C this gives 0°, 120°, 240° — enough
+    // to see the part from a few sides without spending the user's
+    // GPU budget on every default-generated job.
+    3
+}
+
 impl Default for MultiAxisRoughingParams {
     fn default() -> Self {
         MultiAxisRoughingParams {
@@ -56,8 +103,13 @@ impl Default for MultiAxisRoughingParams {
             step_over: 0.5,
             feed_rate: 800.0,
             stock_to_leave: 0.5,
+            floor_stock_mm: None,
+            wall_stock_mm: None,
+            break_through_mm: 0.0,
             max_tilt_deg: 45.0,
             lead_angle: 0.0,
+            a_steps: 2,
+            c_steps: 3,
             direction: crate::strategies::CutDirection::Climb,
             z_range: crate::strategies::ZRange::default(),
             spring_pass: crate::strategies::SpringPass::default(),
@@ -76,23 +128,90 @@ impl ToolpathStrategy for MultiAxisRoughing {
         &self,
         model: &WorkpieceModel,
         tool: &Tool,
-        _machine: &MachineConfig,
+        machine: &MachineConfig,
         params: &MultiAxisRoughingParams,
     ) -> Result<Vec<Toolpath>> {
-        let stock = model.stock_aabb();
-        let part = &model.aabb;
+        // Read the machine's actual rotary travel from its kinematic
+        // config. `RotaryAxis` stores limits in radians.
+        let KinematicType::TableTable { a_axis, c_axis } = &machine.axes;
+        let a_min = a_axis.min_angle;
+        let a_max = a_axis.max_angle;
+        let c_min = c_axis.min_angle;
+        let c_max = c_axis.max_angle;
 
-        let tool_r = tool.shape.diameter() / 2.0;
-        let step_over_mm = (tool.shape.diameter() * params.step_over).max(0.1);
+        let a_steps = params.a_steps.max(1);
+        let c_steps = params.c_steps.max(1);
 
-        let x_min = stock.mins.x as f64 + tool_r;
-        let x_max = stock.maxs.x as f64 - tool_r;
-        let y_min = stock.mins.y as f64 + tool_r;
-        let y_max = stock.maxs.y as f64 - tool_r;
-        let z_top = stock.maxs.z as f64;
-        let z_bot = part.mins.z as f64;
+        // For a continuous-C trunnion (c_max - c_min ≈ 2π) we don't
+        // want both the start AND end sample because they coincide.
+        // Treat the C span as a half-open interval [c_min, c_max) by
+        // dropping the final index when the wrap is full-circle.
+        let c_is_continuous = (c_max - c_min - std::f64::consts::TAU).abs() < 1e-3
+            || (c_max - c_min).abs() > std::f64::consts::TAU - 1e-3;
 
-        if x_min >= x_max || y_min >= y_max || z_top <= z_bot {
+        let mut all_paths: Vec<Toolpath> = Vec::new();
+        let three_plus_two = crate::strategies::ThreePlusTwo;
+
+        for ai in 0..a_steps {
+            let a_t = if a_steps == 1 {
+                0.5
+            } else {
+                ai as f64 / (a_steps - 1) as f64
+            };
+            let a_rad = a_min + (a_max - a_min) * a_t;
+
+            for ci in 0..c_steps {
+                let c_t = if c_steps == 1 {
+                    if c_is_continuous { 0.0 } else { 0.5 }
+                } else if c_is_continuous {
+                    ci as f64 / c_steps as f64
+                } else {
+                    ci as f64 / (c_steps - 1) as f64
+                };
+                let c_rad = c_min + (c_max - c_min) * c_t;
+
+                // Delegate the actual raster to the 3+2 strategy.
+                // It already knows how to (a) tilt the workpiece into
+                // a local frame for the indexed (A, C), (b) raycast
+                // along that tilted axis, (c) honour floor / wall
+                // skin + break-through. Carrying the depth and
+                // cross-cutting params through keeps the user's
+                // settings in effect at every orientation.
+                let p32 = crate::strategies::ThreePlusTwoParams {
+                    a_deg: a_rad.to_degrees(),
+                    c_deg: c_rad.to_degrees(),
+                    step_down: params.step_down,
+                    step_over: params.step_over,
+                    feed_rate: params.feed_rate,
+                    stock_to_leave: params.stock_to_leave,
+                    floor_stock_mm: params.floor_stock_mm,
+                    wall_stock_mm: params.wall_stock_mm,
+                    break_through_mm: params.break_through_mm,
+                    direction: params.direction,
+                    z_range: params.z_range,
+                    spring_pass: params.spring_pass,
+                    step_over_cusp_mm: None,
+                };
+
+                let paths = three_plus_two.generate(model, tool, machine, &p32)?;
+                let label = format!(
+                    "5-Axis Roughing — A={:.1}° C={:.1}°",
+                    a_rad.to_degrees(),
+                    c_rad.to_degrees(),
+                );
+                for mut tp in paths {
+                    if !tp.points.is_empty() {
+                        // Override the 3+2 label so the Operations
+                        // panel shows the orientation directly.
+                        tp.name = label.clone();
+                        tp.operation = OperationType::Roughing;
+                        all_paths.push(tp);
+                    }
+                }
+            }
+        }
+
+        if all_paths.is_empty() {
             return Ok(vec![Toolpath::new(
                 tool.id,
                 OperationType::Roughing,
@@ -100,104 +219,7 @@ impl ToolpathStrategy for MultiAxisRoughing {
             )]);
         }
 
-        let mut tp = Toolpath::new(tool.id, OperationType::Roughing, "Simultaneous 5-Axis Roughing");
-        let safe_z = z_top + 10.0;
-        let max_tilt_rad = params.max_tilt_deg.to_radians();
-
-        // Layer-by-layer step-down
-        let mut z = z_top;
-        while z > z_bot {
-            z = (z - params.step_down).max(z_bot);
-
-            let mut y = y_min;
-            let mut forward = true;
-            while y <= y_max {
-                let (xa, xb) = if forward { (x_min, x_max) } else { (x_max, x_min) };
-                let dist = (xb - xa).abs();
-                let steps = (dist / 1.0).ceil() as usize;
-                let mut pass_points = Vec::new();
-
-                for i in 0..=steps {
-                    let t = i as f64 / steps as f64;
-                    let x = xa + (xb - xa) * t;
-
-                    // Raycast straight down to find the surface normal
-                    let ray_start = Point3::new(x as f32, y as f32, safe_z as f32);
-                    let ray_dir = Vector3::new(0.0, 0.0, -1.0_f32);
-                    let ray = Ray::new(ray_start, ray_dir);
-
-                    let mut surface_z = z_bot;
-                    let mut orientation = Unit::new_normalize(Vector3::z());
-
-                    if let Some(inter) = model.mesh.cast_local_ray_and_get_normal(&ray, (safe_z - z_bot) as f32, true) {
-                        surface_z = (safe_z - inter.time_of_impact as f64).max(z_bot);
-                        let mut normal = Vector3::new(inter.normal.x as f64, inter.normal.y as f64, inter.normal.z as f64);
-                        if normal.z < 0.0 { normal = -normal; }
-
-                        // Limit tilt angle
-                        let vertical = Vector3::z();
-                        let angle = normal.dot(&vertical).acos();
-                        if angle > max_tilt_rad {
-                            let axis = vertical.cross(&normal).normalize();
-                            let rot = Rotation3::from_axis_angle(&Unit::new_normalize(axis), max_tilt_rad);
-                            normal = rot * vertical;
-                        }
-                        orientation = Unit::new_normalize(normal);
-                    }
-
-                    // Apply lead angle if any
-                    if params.lead_angle != 0.0 {
-                        let direction = if forward { 1.0 } else { -1.0 };
-                        let travel_vec = Vector3::new(direction, 0.0, 0.0);
-                        let tilt_axis = if travel_vec.cross(&orientation.into_inner()).norm() > 0.001 {
-                            Unit::new_normalize(travel_vec.cross(&orientation.into_inner()))
-                        } else {
-                            Unit::new_normalize(Vector3::y())
-                        };
-                        let lead_rot = Rotation3::from_axis_angle(&tilt_axis, -params.lead_angle.to_radians() * direction);
-                        orientation = Unit::new_normalize(lead_rot * orientation.into_inner());
-                    }
-
-                    let target_z = z.max(surface_z + params.stock_to_leave);
-                    pass_points.push(ToolpathPoint {
-                        position: Point3::new(x, y, target_z),
-                        orientation,
-                        feed_rate: params.feed_rate,
-                        move_type: MoveType::Linear,
-                    });
-                }
-
-                if !pass_points.is_empty() {
-                    // Lead-in
-                    let first = pass_points[0].position;
-                    tp.points.push(ToolpathPoint {
-                        position: Point3::new(first.x, first.y, safe_z),
-                        orientation: pass_points[0].orientation,
-                        feed_rate: 0.0,
-                        move_type: MoveType::Rapid,
-                    });
-                    
-                    for (idx, mut pt) in pass_points.into_iter().enumerate() {
-                        if idx == 0 { pt.move_type = MoveType::LeadIn; }
-                        tp.points.push(pt);
-                    }
-
-                    // Retract
-                    let last = tp.points.last().unwrap().position;
-                    tp.points.push(ToolpathPoint {
-                        position: Point3::new(last.x, last.y, safe_z),
-                        orientation: tp.points.last().unwrap().orientation,
-                        feed_rate: 0.0,
-                        move_type: MoveType::Retract,
-                    });
-                }
-
-                y += step_over_mm;
-                forward = !forward;
-            }
-        }
-
-        Ok(vec![tp])
+        Ok(all_paths)
     }
 }
 
@@ -232,8 +254,33 @@ mod tests {
         let paths = MultiAxisRoughing
             .generate(&model, &tool, &machine, &MultiAxisRoughingParams::default())
             .expect("should not error on a normal model");
-        assert_eq!(paths.len(), 1);
-        assert!(!paths[0].points.is_empty(), "should produce raster points");
+        // Multi-orientation strategy returns one path per (A, C) sample.
+        // Default config: A = 3 × C = 4 = 12 orientations; some may be
+        // empty (e.g. tool can't reach from a given angle), so the
+        // assertion is "at least one path with content."
+        assert!(!paths.is_empty(), "should produce at least one orientation");
+        let any_with_points = paths.iter().any(|p| !p.points.is_empty());
+        assert!(any_with_points, "at least one orientation must emit raster points");
+    }
+
+    #[test]
+    fn multi_orientation_produces_one_path_per_a_c_sample() {
+        // Regression for the multi-orientation rewrite: with `a_steps`
+        // and `c_steps` both > 1, we expect one path per (A, C) cell.
+        let model = test_model();
+        let tool = Tool::flat_end(1, "6mm flat", 6.0, 20.0);
+        let machine = crate::kinematics::default_machines::default_trunnion_config();
+        let params = MultiAxisRoughingParams {
+            a_steps: 2,
+            c_steps: 3,
+            ..MultiAxisRoughingParams::default()
+        };
+        let paths = MultiAxisRoughing.generate(&model, &tool, &machine, &params).unwrap();
+        // Some orientations may emit empty paths (filtered out by
+        // `if !tp.points.is_empty()` in the strategy). At least one
+        // should land, and we should never exceed the grid size.
+        assert!(!paths.is_empty(), "expected at least one orientation pass");
+        assert!(paths.len() <= 2 * 3, "should not exceed the A*C grid size");
     }
 
     #[test]
@@ -244,31 +291,41 @@ mod tests {
         let paths = MultiAxisRoughing
             .generate(&model, &tool, &machine, &MultiAxisRoughingParams::default())
             .unwrap();
-        // Stock margin = 5 → stock extends past the part footprint.
-        let any_outside_part = paths[0].points.iter().any(|p| p.position.x < 0.0);
+        // Stock margin = 5 → at least one orientation's raster should
+        // reach into that margin (x < 0 = beyond the part footprint).
+        let any_outside_part = paths
+            .iter()
+            .flat_map(|p| p.points.iter())
+            .any(|p| p.position.x < 0.0);
         assert!(
             any_outside_part,
-            "raster should reach into the stock margin (x < part_min_x)"
+            "raster should reach into the stock margin (x < part_min_x) on at least one orientation"
         );
     }
 
     #[test]
-    fn tool_axes_are_not_all_vertical() {
-        // The sloped triangle mesh should produce normals that tilt the tool
-        // away from pure +Z on at least some points.
+    fn tool_axes_span_multiple_orientations() {
+        // The multi-orientation strategy emits a sequence of indexed
+        // passes — every pass has a constant axis, and the axes
+        // across passes must span more than one direction. (If they
+        // were all the same it'd be no better than 3+2.)
         let model = test_model();
         let tool = Tool::flat_end(1, "6mm flat", 6.0, 20.0);
         let machine = crate::kinematics::default_machines::default_trunnion_config();
         let paths = MultiAxisRoughing
             .generate(&model, &tool, &machine, &MultiAxisRoughingParams::default())
             .unwrap();
-        let any_tilted = paths[0]
-            .points
+        // Collect the first cut-point orientation of each non-empty path.
+        let axes: Vec<_> = paths
             .iter()
-            .any(|p| p.orientation.z < 0.999);
+            .filter_map(|p| p.points.first().map(|pt| pt.orientation.into_inner()))
+            .collect();
+        assert!(axes.len() >= 2, "need at least two orientation passes");
+        let first = axes[0];
+        let any_different = axes.iter().any(|a| (a - first).norm() > 1e-3);
         assert!(
-            any_tilted,
-            "at least some toolpath points should have a tilted axis"
+            any_different,
+            "orientations across passes must vary — that's the whole point of multi-axis roughing"
         );
     }
 
@@ -280,11 +337,13 @@ mod tests {
         let paths = MultiAxisRoughing
             .generate(&model, &tool, &machine, &MultiAxisRoughingParams::default())
             .unwrap();
-        assert_eq!(
-            paths[0].operation,
-            crate::toolpath::OperationType::Roughing,
-            "strategy must emit Roughing operation type"
-        );
+        for p in &paths {
+            assert_eq!(
+                p.operation,
+                crate::toolpath::OperationType::Roughing,
+                "every path the strategy emits should be tagged Roughing"
+            );
+        }
     }
 
     #[test]
@@ -306,4 +365,5 @@ mod tests {
         assert!((decoded.stock_to_leave - 0.0).abs() < 1e-9, "stock_to_leave default");
         assert!((decoded.lead_angle - 0.0).abs() < 1e-9, "lead_angle default");
     }
+
 }

@@ -22,6 +22,7 @@ pub(super) fn default_params_for(strategy: &str) -> serde_json::Value {
         "Tapping" => serde_json::to_value(TappingParams::default()).unwrap(),
         "Thread Milling" => serde_json::to_value(ThreadMillingParams::default()).unwrap(),
         "Pocket Clearing" => serde_json::to_value(PocketClearingParams::default()).unwrap(),
+        "Simultaneous 4-Axis" => serde_json::to_value(Simultaneous4AxisParams::default()).unwrap(),
         "Simultaneous 5-Axis Roughing" => serde_json::to_value(MultiAxisRoughingParams::default()).unwrap(),
         _ => serde_json::Value::Object(Default::default()),
     }
@@ -44,6 +45,7 @@ pub(super) fn show_strategy_params(
             changed |= drag(ui, "Step-over", &mut p.step_over, 0.01, "");
             changed |= cusp_height_control(ui, &mut p.step_over_cusp_mm);
             changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
+            changed |= depth_controls(ui, p.stock_to_leave, &mut p.break_through_mm, &mut p.floor_stock_mm, &mut p.wall_stock_mm);
             changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
             if changed {
                 op.params = serde_json::to_value(&p).unwrap();
@@ -64,6 +66,7 @@ pub(super) fn show_strategy_params(
             changed |= drag(ui, "Step-over", &mut p.step_over, 0.01, "");
             changed |= cusp_height_control(ui, &mut p.step_over_cusp_mm);
             changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
+            changed |= depth_controls(ui, p.stock_to_leave, &mut p.break_through_mm, &mut p.floor_stock_mm, &mut p.wall_stock_mm);
             changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
             if changed {
                 op.params = serde_json::to_value(&p).unwrap();
@@ -76,6 +79,9 @@ pub(super) fn show_strategy_params(
             changed |= drag(ui, "Max engagement", &mut p.max_engagement_deg, 1.0, "deg");
             changed |= drag(ui, "Step-down", &mut p.step_down, 0.1, "mm");
             changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
+            changed |= drag(ui, "Stock to leave", &mut p.stock_to_leave, 0.05, "mm");
+            changed |= depth_controls(ui, p.stock_to_leave, &mut p.break_through_mm, &mut p.floor_stock_mm, &mut p.wall_stock_mm);
+            changed |= entry_mode_picker(ui, &mut p.entry_mode);
             changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
             if changed {
                 op.params = serde_json::to_value(&p).unwrap();
@@ -88,6 +94,8 @@ pub(super) fn show_strategy_params(
             changed |= drag(ui, "Step-down", &mut p.step_down, 0.1, "mm");
             changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
             changed |= drag(ui, "Tolerance", &mut p.tolerance, 0.001, "mm");
+            changed |= drag(ui, "Stock to leave", &mut p.stock_to_leave, 0.05, "mm");
+            changed |= depth_controls(ui, p.stock_to_leave, &mut p.break_through_mm, &mut p.floor_stock_mm, &mut p.wall_stock_mm);
             changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
             if changed {
                 op.params = serde_json::to_value(&p).unwrap();
@@ -121,6 +129,11 @@ pub(super) fn show_strategy_params(
             changed |= cusp_height_control(ui, &mut p.step_over_cusp_mm);
             changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
             changed |= drag(ui, "Tolerance", &mut p.tolerance, 0.001, "mm");
+            changed |= drag(ui, "Stock to leave", &mut p.stock_to_leave, 0.05, "mm");
+            // Surface Normal has no Z floor of its own — `break_through_mm`
+            // is carried in the params for UI parity but ignored by
+            // the generator. `wall_stock_mm` is the meaningful override.
+            changed |= depth_controls(ui, p.stock_to_leave, &mut p.break_through_mm, &mut p.floor_stock_mm, &mut p.wall_stock_mm);
             changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
             if changed {
                 op.params = serde_json::to_value(&p).unwrap();
@@ -152,6 +165,8 @@ pub(super) fn show_strategy_params(
             changed |= cusp_height_control(ui, &mut p.step_over_cusp_mm);
             changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
             changed |= drag(ui, "Tolerance", &mut p.tolerance, 0.001, "mm");
+            changed |= drag(ui, "Stock to leave", &mut p.stock_to_leave, 0.05, "mm");
+            changed |= depth_controls(ui, p.stock_to_leave, &mut p.break_through_mm, &mut p.floor_stock_mm, &mut p.wall_stock_mm);
             changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
             if changed {
                 op.params = serde_json::to_value(&p).unwrap();
@@ -366,6 +381,22 @@ pub(super) fn show_strategy_params(
             changed |= drag(ui, "Step-over", &mut p.step_over, 0.01, "");
             changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
             changed |= drag(ui, "Stock to leave", &mut p.stock_to_leave, 0.05, "mm");
+            changed |= depth_controls(ui, p.stock_to_leave, &mut p.break_through_mm, &mut p.floor_stock_mm, &mut p.wall_stock_mm);
+            changed |= entry_mode_picker(ui, &mut p.entry_mode);
+            changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
+            if changed {
+                op.params = serde_json::to_value(&p).unwrap();
+            }
+        }
+        "Simultaneous 4-Axis" => {
+            let mut p: Simultaneous4AxisParams =
+                serde_json::from_value(op.params.clone()).unwrap_or_default();
+            let mut changed = false;
+            changed |= drag(ui, "Axial step-over", &mut p.step_over_axial, 0.1, "mm");
+            changed |= drag(ui, "Angular resolution", &mut p.angular_resolution_deg, 0.5, "deg");
+            changed |= drag(ui, "Tolerance", &mut p.tolerance, 0.001, "mm");
+            changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
+            changed |= drag(ui, "Stock to leave", &mut p.stock_to_leave, 0.05, "mm");
             changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
             if changed {
                 op.params = serde_json::to_value(&p).unwrap();
@@ -378,8 +409,37 @@ pub(super) fn show_strategy_params(
             changed |= drag(ui, "Step-down", &mut p.step_down, 0.1, "mm");
             changed |= drag(ui, "Step-over", &mut p.step_over, 0.01, "");
             changed |= drag(ui, "Feed rate", &mut p.feed_rate, 10.0, "mm/min");
-            changed |= drag(ui, "Max tilt", &mut p.max_tilt_deg, 0.5, "deg");
-            changed |= drag(ui, "Lead angle", &mut p.lead_angle, 0.5, "deg");
+            ui.separator();
+            ui.weak("Orientation sampling (uses machine A/C travel limits):");
+            // A and C step counts. The strategy samples (A, C) at
+            // these many evenly-spaced angles across the machine's
+            // rotary travel and runs a 3+2 raster at each — that's
+            // what makes the program actually use the full 5-axis
+            // envelope instead of just rastering from above.
+            ui.horizontal(|ui| {
+                ui.label("A samples:");
+                let mut a_steps = p.a_steps as f64;
+                if ui.add(egui::DragValue::new(&mut a_steps).speed(1.0).range(1.0..=11.0))
+                    .on_hover_text("Number of A-axis samples across the machine's full A travel.")
+                    .changed()
+                {
+                    p.a_steps = a_steps.max(1.0) as usize;
+                    changed = true;
+                }
+                ui.label("C samples:");
+                let mut c_steps = p.c_steps as f64;
+                if ui.add(egui::DragValue::new(&mut c_steps).speed(1.0).range(1.0..=12.0))
+                    .on_hover_text("Number of C-axis samples across the machine's full C travel.\nFor a full-circle C trunnion, 4 = top + 3 cardinal sides per A.")
+                    .changed()
+                {
+                    p.c_steps = c_steps.max(1.0) as usize;
+                    changed = true;
+                }
+                ui.weak(format!("→ {} passes", p.a_steps * p.c_steps));
+            });
+            ui.separator();
+            changed |= drag(ui, "Stock to leave", &mut p.stock_to_leave, 0.05, "mm");
+            changed |= depth_controls(ui, p.stock_to_leave, &mut p.break_through_mm, &mut p.floor_stock_mm, &mut p.wall_stock_mm);
             changed |= common_strategy_controls(ui, &mut p.direction, &mut p.z_range, &mut p.spring_pass);
             if changed {
                 op.params = serde_json::to_value(&p).unwrap();
@@ -389,6 +449,125 @@ pub(super) fn show_strategy_params(
             ui.weak("(unknown strategy)");
         }
     }
+}
+
+/// Shared editor for the three depth-related overrides that almost
+/// every roughing / finishing strategy now exposes:
+///
+/// - `break_through_mm`: how far past the part bottom to cut.
+/// - `floor_stock_mm`:   axial skin override (None = use `stock_to_leave`).
+/// - `wall_stock_mm`:    radial skin override (None = use `stock_to_leave`).
+///
+/// Renders in a single collapsible group so the per-strategy editor
+/// stays uncluttered when the user doesn't want to touch them.
+fn depth_controls(
+    ui: &mut egui::Ui,
+    base_skin: f64,
+    break_through_mm: &mut f64,
+    floor_stock_mm: &mut Option<f64>,
+    wall_stock_mm: &mut Option<f64>,
+) -> bool {
+    let mut changed = false;
+    ui.separator();
+    ui.collapsing("Depth & skin", |ui| {
+        changed |= drag(ui, "Break-through", break_through_mm, 0.1, "mm");
+        ui.weak(
+            "How far past the part floor the cutter dips on its last pass.\n\
+             0 = stop at the bottom; >0 clears the burr on through-features."
+        );
+        ui.add_space(4.0);
+
+        // Floor skin override
+        let mut has_floor = floor_stock_mm.is_some();
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut has_floor, "Floor skin (mm)")
+                .on_hover_text(
+                    "Axial skin override. Defaults to Stock-to-leave when off.\n\
+                     Use 0 here with a non-zero wall skin to clear the floor\n\
+                     while leaving extra material on vertical walls for the\n\
+                     finishing pass."
+                )
+                .changed()
+            {
+                *floor_stock_mm = if has_floor { Some(base_skin.max(0.0)) } else { None };
+                changed = true;
+            }
+            if let Some(v) = floor_stock_mm.as_mut() {
+                if ui.add(egui::DragValue::new(v).speed(0.01).range(0.0..=50.0).suffix(" mm")).changed() {
+                    changed = true;
+                }
+            }
+        });
+
+        // Wall skin override
+        let mut has_wall = wall_stock_mm.is_some();
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut has_wall, "Wall skin (mm)")
+                .on_hover_text(
+                    "Radial skin override. Defaults to Stock-to-leave when off.\n\
+                     Honoured by Contour Parallel / Pocket Clearing / Surface\n\
+                     Normal / Geodesic; advisory for raster roughing strategies."
+                )
+                .changed()
+            {
+                *wall_stock_mm = if has_wall { Some(base_skin.max(0.0)) } else { None };
+                changed = true;
+            }
+            if let Some(v) = wall_stock_mm.as_mut() {
+                if ui.add(egui::DragValue::new(v).speed(0.01).range(0.0..=50.0).suffix(" mm")).changed() {
+                    changed = true;
+                }
+            }
+        });
+    });
+    changed
+}
+
+/// Editor for the `EntryMode` enum used by roughing strategies that
+/// support ramp / helical entry. Renders a three-button picker plus
+/// the parameters relevant to the active mode (ramp angle, helix
+/// radius / pitch). Returns `true` if anything changed.
+fn entry_mode_picker(ui: &mut egui::Ui, mode: &mut EntryMode) -> bool {
+    let mut changed = false;
+    ui.separator();
+    ui.weak("Entry mode:");
+    ui.horizontal(|ui| {
+        let is_plunge = matches!(mode, EntryMode::Plunge);
+        let is_ramp = matches!(mode, EntryMode::Ramp { .. });
+        let is_helix = matches!(mode, EntryMode::Helical { .. });
+        if ui.selectable_label(is_plunge, "Plunge")
+            .on_hover_text("Vertical descent at the plunge rate. Default. Fine for centre-cutting tools.")
+            .clicked() && !is_plunge
+        {
+            *mode = EntryMode::Plunge;
+            changed = true;
+        }
+        if ui.selectable_label(is_ramp, "Ramp")
+            .on_hover_text("Descend at an angle while advancing along the cut direction. Safer for non-centre-cutting end mills.")
+            .clicked() && !is_ramp
+        {
+            *mode = EntryMode::Ramp { angle_deg: 5.0 };
+            changed = true;
+        }
+        if ui.selectable_label(is_helix, "Helical")
+            .on_hover_text("Spiral down into the cut. Use inside closed pockets where a ramp can't start from outside material.")
+            .clicked() && !is_helix
+        {
+            *mode = EntryMode::Helical { radius_mm: 2.0, pitch_mm: 0.5 };
+            changed = true;
+        }
+    });
+    match mode {
+        EntryMode::Plunge => {}
+        EntryMode::Ramp { angle_deg } => {
+            changed |= drag(ui, "Ramp angle", angle_deg, 0.5, "deg");
+        }
+        EntryMode::Helical { radius_mm, pitch_mm } => {
+            changed |= drag(ui, "Helix radius", radius_mm, 0.1, "mm");
+            changed |= drag(ui, "Helix pitch", pitch_mm, 0.05, "mm/rev");
+        }
+    }
+    changed
 }
 
 /// Helper: labeled drag-value row. Returns true if changed.

@@ -32,6 +32,203 @@ impl Default for ThreadDirection {
     }
 }
 
+// ── Entry mode (Plunge / Ramp / Helical) ───────────────────────────────────
+
+/// How the cutter enters material at the start of every cutting block.
+///
+/// - [`EntryMode::Plunge`] — straight vertical descent at plunge rate.
+///   Default. Fine for centre-cutting end mills and ball-end finishing.
+/// - [`EntryMode::Ramp`] — descend at `angle_deg` from horizontal while
+///   advancing along the cut direction. Safer for non-centre-cutting
+///   end mills and produces less tool stress on roughing plunges.
+/// - [`EntryMode::Helical`] — descend in a helix of `radius_mm` and
+///   `pitch_mm`. Used when there's no clearance to ramp from outside
+///   material — i.e. inside a closed pocket.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode")]
+pub enum EntryMode {
+    Plunge,
+    Ramp { angle_deg: f64 },
+    Helical { radius_mm: f64, pitch_mm: f64 },
+}
+
+impl Default for EntryMode {
+    fn default() -> Self {
+        EntryMode::Plunge
+    }
+}
+
+impl EntryMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            EntryMode::Plunge => "Plunge",
+            EntryMode::Ramp { .. } => "Ramp",
+            EntryMode::Helical { .. } => "Helical",
+        }
+    }
+}
+
+/// Replace every Rapid→LeadIn→Linear sequence in `tp` with an
+/// entry-mode-specific approach.
+///
+/// The shape of each pass after a roughing-style generator finishes is:
+///
+/// ```text
+///   …          ← previous block / start of program
+///   Rapid    [pos: cut_start.x, cut_start.y, safe_z]
+///   LeadIn   [pos: cut_start.x, cut_start.y, cut_z, feed = plunge]
+///   Linear   [first proper cut at (cx, cy, cut_z)]
+///   …
+/// ```
+///
+/// For `Plunge` this is left untouched — the existing `LeadIn` *is* a
+/// vertical plunge. For `Ramp` and `Helical` we replace the `LeadIn`
+/// with a sequence of points that approaches the cut at the requested
+/// angle / on the requested helix, all at the plunge feed.
+///
+/// `plunge_feed_factor` (typically 0.5) scales the cutting feed to a
+/// safer entry feed — same convention the strategies use today for
+/// LeadIn moves.
+pub fn apply_entry_mode(
+    tp: &mut Toolpath,
+    mode: &EntryMode,
+    plunge_feed_factor: f64,
+) {
+    if matches!(mode, EntryMode::Plunge) {
+        return;
+    }
+    if tp.points.len() < 3 {
+        return;
+    }
+
+    let mut out: Vec<crate::toolpath::ToolpathPoint> = Vec::with_capacity(tp.points.len() * 2);
+    let mut i = 0;
+    while i < tp.points.len() {
+        // Pattern match: Rapid at high Z → LeadIn at cut Z → Linear/LeadOut.
+        let here = &tp.points[i];
+        let lead = tp.points.get(i + 1);
+        let next = tp.points.get(i + 2);
+        let is_pattern = matches!(here.move_type, MoveType::Rapid)
+            && matches!(lead.map(|p| p.move_type), Some(MoveType::LeadIn))
+            && matches!(next.map(|p| p.move_type), Some(MoveType::Linear | MoveType::LeadOut));
+
+        if !is_pattern {
+            out.push(here.clone());
+            i += 1;
+            continue;
+        }
+        let rapid = here.clone();
+        let lead = lead.unwrap().clone();
+        let next = next.unwrap();
+
+        // Geometry of the descent: from rapid.z down to lead.z at the
+        // cut entry XY (lead.position). The direction of travel for
+        // the rest of the pass is from `lead` toward `next`.
+        let dz = (rapid.position.z - lead.position.z).max(0.0);
+        if dz <= 1e-6 {
+            // No vertical descent (LeadIn was already at safe_z, or
+            // the geometry is degenerate). Keep the original points.
+            out.push(rapid);
+            out.push(lead);
+            i += 2;
+            continue;
+        }
+        let dir = next.position - lead.position;
+        let dir_xy_len = (dir.x * dir.x + dir.y * dir.y).sqrt();
+        if dir_xy_len < 1e-6 {
+            // Vertical-only cut after the lead-in — can't ramp.
+            out.push(rapid);
+            out.push(lead);
+            i += 2;
+            continue;
+        }
+        let dir_xy = nalgebra::Vector3::new(dir.x / dir_xy_len, dir.y / dir_xy_len, 0.0);
+
+        // Always preserve the Rapid (the tool needs to be above the
+        // workpiece before we start the entry move).
+        out.push(rapid.clone());
+
+        let plunge_feed = (next.feed_rate * plunge_feed_factor).max(1.0);
+
+        match *mode {
+            EntryMode::Plunge => unreachable!(),
+            EntryMode::Ramp { angle_deg } => {
+                let angle_rad = angle_deg.to_radians().clamp(1.0_f64.to_radians(), 60.0_f64.to_radians());
+                let horiz_run = dz / angle_rad.tan();
+                // Discretise the ramp into a few segments so a long
+                // ramp follows the model's local contour through the
+                // intermediate Linear moves (real strategies often
+                // re-evaluate part_top per X step).
+                let segments = (horiz_run / 1.0).ceil().clamp(2.0, 32.0) as usize;
+                let start_xy = nalgebra::Point3::new(
+                    lead.position.x - dir_xy.x * horiz_run,
+                    lead.position.y - dir_xy.y * horiz_run,
+                    rapid.position.z,
+                );
+                // Replace the LeadIn with a sequence: start of ramp at
+                // safe-Z, walking forward + descending at the chosen
+                // angle, ending at the original lead position.
+                for k in 0..=segments {
+                    let t = k as f64 / segments as f64;
+                    let pos = nalgebra::Point3::new(
+                        start_xy.x + (lead.position.x - start_xy.x) * t,
+                        start_xy.y + (lead.position.y - start_xy.y) * t,
+                        start_xy.z + (lead.position.z - start_xy.z) * t,
+                    );
+                    out.push(crate::toolpath::ToolpathPoint {
+                        position: pos,
+                        orientation: lead.orientation,
+                        feed_rate: plunge_feed,
+                        move_type: MoveType::LeadIn,
+                    });
+                }
+            }
+            EntryMode::Helical { radius_mm, pitch_mm } => {
+                let radius = radius_mm.max(0.1);
+                let pitch = pitch_mm.max(0.1);
+                let n_revs = (dz / pitch).max(0.5);
+                let total_steps = ((n_revs * 36.0).ceil() as usize).max(12);
+                // Helix axis = lead.position XY; entry side chosen so
+                // the helix ENDS heading along `dir_xy` — that gives a
+                // tangent entry into the first Linear move.
+                let cx = lead.position.x - dir_xy.x * radius;
+                let cy = lead.position.y - dir_xy.y * radius;
+                // Start angle is computed so the end (last step) has
+                // tangent = +dir_xy; that means the final radial
+                // direction is +dir_xy and the end angle is the
+                // angle of dir_xy plus 0 (radial outward). We just
+                // sweep `n_revs * 2π` and orient the start frame so
+                // the last point sits on the +dir_xy axis from the
+                // centre.
+                let end_angle = dir_xy.y.atan2(dir_xy.x);
+                let total_sweep = n_revs * std::f64::consts::TAU;
+                let start_angle = end_angle - total_sweep;
+                for k in 0..=total_steps {
+                    let t = k as f64 / total_steps as f64;
+                    let theta = start_angle + total_sweep * t;
+                    let pos = nalgebra::Point3::new(
+                        cx + radius * theta.cos(),
+                        cy + radius * theta.sin(),
+                        rapid.position.z + (lead.position.z - rapid.position.z) * t,
+                    );
+                    out.push(crate::toolpath::ToolpathPoint {
+                        position: pos,
+                        orientation: lead.orientation,
+                        feed_rate: plunge_feed,
+                        move_type: MoveType::LeadIn,
+                    });
+                }
+            }
+        }
+
+        // Skip the original LeadIn — our replacement ends right where
+        // it would have. Continue from the Linear point.
+        i += 2;
+    }
+
+    tp.points = out;
+}
+
 // ── Tap mode ──────────────────────────────────────────────────────────────
 
 /// Rigid vs Floating tap mode. Rigid tapping requires the controller to
@@ -430,6 +627,51 @@ mod tests {
             "finer cusp should give a smaller step-over: fine={fine}, coarse={coarse}");
         // Coarse should be roughly 2 * sqrt(2 * 3 * 0.05 - 0.0025) ≈ 1.09 mm.
         assert!(coarse > 0.5 && coarse < 1.5, "coarse step out of range: {coarse}");
+    }
+
+    #[test]
+    fn entry_mode_plunge_is_a_no_op() {
+        let mut tp = Toolpath::new(1, OperationType::Roughing, "t");
+        tp.points.push(rapid([0.0, 0.0, 10.0]));
+        tp.points.push(ToolpathPoint {
+            position: Point3::new(0.0, 0.0, 0.0),
+            orientation: Vector3::z_axis(),
+            feed_rate: 400.0,
+            move_type: MoveType::LeadIn,
+        });
+        tp.points.push(cut([10.0, 0.0, 0.0]));
+        let before = tp.points.len();
+        apply_entry_mode(&mut tp, &EntryMode::Plunge, 0.5);
+        assert_eq!(tp.points.len(), before);
+    }
+
+    #[test]
+    fn entry_mode_ramp_replaces_lead_in_with_multiple_points() {
+        let mut tp = Toolpath::new(1, OperationType::Roughing, "t");
+        tp.points.push(rapid([0.0, 0.0, 10.0]));
+        tp.points.push(ToolpathPoint {
+            position: Point3::new(0.0, 0.0, 0.0),
+            orientation: Vector3::z_axis(),
+            feed_rate: 800.0,
+            move_type: MoveType::LeadIn,
+        });
+        tp.points.push(cut([10.0, 0.0, 0.0]));
+        apply_entry_mode(&mut tp, &EntryMode::Ramp { angle_deg: 5.0 }, 0.5);
+        // After: Rapid + many LeadIn segments + the original Linear.
+        // First and last points: rapid (unchanged) and the Linear we kept.
+        assert!(tp.points.len() > 3, "ramp should add intermediate points");
+        assert!(matches!(tp.points[0].move_type, MoveType::Rapid));
+        // The ramp ends with LeadIn at the original cut-entry Z.
+        let mut found_endpoint = false;
+        for pt in &tp.points {
+            if pt.move_type == MoveType::LeadIn
+                && (pt.position.x - 0.0).abs() < 1e-6
+                && (pt.position.z - 0.0).abs() < 1e-6
+            {
+                found_endpoint = true;
+            }
+        }
+        assert!(found_endpoint, "ramp must end at the original LeadIn position");
     }
 
     #[test]

@@ -58,11 +58,16 @@ pub struct MarchingCubes {
 
 impl MarchingCubes {
     pub fn new(device: &wgpu::Device) -> Self {
-        // ── Vertex buffer (storage + vertex usage) ─────────────────
+        // ── Vertex buffer (storage + vertex + copy-src usage) ─────
+        // COPY_SRC lets `download` snapshot the extracted vertices
+        // to a CPU-readable staging buffer so we can write them out
+        // as STL.
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("mc_vertex_buffer"),
             size: (MAX_VERTICES as u64) * (FLOATS_PER_VERTEX as u64) * 4,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
 
@@ -254,6 +259,88 @@ impl MarchingCubes {
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.draw_indirect(&self.indirect_buffer, 0);
     }
+
+    /// Read the current extracted vertex set back to CPU. Returns a
+    /// flat `Vec<f32>` with [`FLOATS_PER_VERTEX`] entries per vertex
+    /// (position.xyz + normal.xyz + color.xyz). Vertices come out in
+    /// triangle order — every consecutive 3 belong to one triangle —
+    /// so the caller can emit them straight to an STL writer.
+    ///
+    /// Blocks the calling thread while waiting for the GPU and the
+    /// buffer mapping to complete. Acceptable for the export menu
+    /// item but **don't** call this every frame.
+    pub fn download(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Vec<f32> {
+        if !self.has_geometry {
+            return Vec::new();
+        }
+        // First, recover the live vertex count from `count_buffer`
+        // (the atomic that the compute shader incremented).
+        let count = match download_u32(device, queue, &self.count_buffer) {
+            Some(c) => c,
+            None => return Vec::new(),
+        };
+        if count == 0 {
+            return Vec::new();
+        }
+        let count = count.min(MAX_VERTICES) as u64;
+        let bytes = count * (FLOATS_PER_VERTEX as u64) * 4;
+
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("mc_vertex_staging"),
+            size: bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("mc_download_encoder"),
+        });
+        enc.copy_buffer_to_buffer(&self.vertex_buffer, 0, &staging, 0, bytes);
+        queue.submit(std::iter::once(enc.finish()));
+
+        let slice = staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+
+        let view = slice.get_mapped_range();
+        let floats: &[f32] = bytemuck::cast_slice(&view);
+        let out = floats.to_vec();
+        drop(view);
+        staging.unmap();
+        out
+    }
+}
+
+/// Single-u32 buffer readback. Used to fetch the MC vertex count
+/// from `count_buffer` so we know exactly how much of the (16 MB)
+/// vertex buffer is live. Returns `None` if the staging buffer
+/// couldn't be mapped (driver hiccup) so the caller can bail
+/// gracefully.
+fn download_u32(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+) -> Option<u32> {
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("mc_count_staging"),
+        size: 4,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("mc_count_download_encoder"),
+    });
+    enc.copy_buffer_to_buffer(src, 0, &staging, 0, 4);
+    queue.submit(std::iter::once(enc.finish()));
+    let slice = staging.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::Maintain::Wait);
+    let view = slice.get_mapped_range();
+    let bytes: [u8; 4] = view.as_ref().try_into().ok()?;
+    let n = u32::from_le_bytes(bytes);
+    drop(view);
+    staging.unmap();
+    Some(n)
 }
 
 // ── Compute shader (with embedded MC tables) ────────────────────────────────

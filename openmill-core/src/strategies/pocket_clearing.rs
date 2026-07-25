@@ -36,14 +36,33 @@ pub struct PocketClearingParams {
     /// Cutting feed rate [mm/min].
     pub feed_rate: f64,
     /// Margin to leave around the floor and walls [mm] (positive = leave more
-    /// stock for a finishing pass).
+    /// stock for a finishing pass). Acts as the default for both axial
+    /// (floor) and radial (wall) skin unless overridden by
+    /// `floor_stock_mm` / `wall_stock_mm`.
     pub stock_to_leave: f64,
+    /// Optional override for the axial (floor) skin [mm]. `None`
+    /// falls back to `stock_to_leave`.
+    #[serde(default)]
+    pub floor_stock_mm: Option<f64>,
+    /// Optional override for the radial (wall) skin [mm]. `None`
+    /// falls back to `stock_to_leave`.
+    #[serde(default)]
+    pub wall_stock_mm: Option<f64>,
+    /// Cut past the pocket floor by this much [mm]. Useful for
+    /// through-pockets in a wasteboard-backed setup.
+    #[serde(default)]
+    pub break_through_mm: f64,
     #[serde(default)]
     pub direction: crate::strategies::CutDirection,
     #[serde(default)]
     pub z_range: crate::strategies::ZRange,
     #[serde(default)]
     pub spring_pass: crate::strategies::SpringPass,
+    /// How the cutter descends into material at the start of each
+    /// raster pass. `Plunge` (default) is a vertical drop; pockets
+    /// without a side-entry frequently benefit from `Helical`.
+    #[serde(default)]
+    pub entry_mode: crate::strategies::EntryMode,
 }
 
 /// Snapshot of a pocket feature embedded in the op params so the op can be
@@ -64,9 +83,13 @@ impl Default for PocketClearingParams {
             step_over: 0.5,
             feed_rate: 800.0,
             stock_to_leave: 0.0,
+            floor_stock_mm: None,
+            wall_stock_mm: None,
+            break_through_mm: 0.0,
             direction: crate::strategies::CutDirection::Climb,
             z_range: crate::strategies::ZRange::default(),
             spring_pass: crate::strategies::SpringPass::default(),
+            entry_mode: crate::strategies::EntryMode::default(),
         }
     }
 }
@@ -101,18 +124,29 @@ impl ToolpathStrategy for PocketClearing {
         let tool_r = tool_d * 0.5;
         let step_over_mm = (tool_d * params.step_over).max(tool_d * 0.05);
         let step_down = params.step_down.max(0.05);
-        let leave = params.stock_to_leave.max(0.0);
+        // Axial (floor) and radial (wall) skin default to
+        // `stock_to_leave` but can be overridden independently — pros
+        // typically want 0 on the floor and a small skin (0.1 mm or so)
+        // on the walls for a clean finishing pass.
+        let floor_skin = params.floor_stock_mm.unwrap_or(params.stock_to_leave).max(0.0);
+        let wall_skin  = params.wall_stock_mm .unwrap_or(params.stock_to_leave).max(0.0);
+        let break_through = params.break_through_mm.max(0.0);
 
         for pocket in &params.pockets {
-            // Raster bounds: a square around the pocket centre, inset by tool_r.
+            // Raster bounds: a square around the pocket centre, inset
+            // by tool_r + wall_skin so the cutter stays clear of the
+            // pocket walls by the configured skin amount.
             let r = pocket.radius;
-            if r <= tool_r + 0.1 { continue; } // pocket too small for this tool
-            let x_min = pocket.center.x - r + tool_r;
-            let x_max = pocket.center.x + r - tool_r;
-            let y_min = pocket.center.y - r + tool_r;
-            let y_max = pocket.center.y + r - tool_r;
+            let inset = tool_r + wall_skin;
+            if r <= inset + 0.1 { continue; } // pocket too small for this tool
+            let x_min = pocket.center.x - r + inset;
+            let x_max = pocket.center.x + r - inset;
+            let y_min = pocket.center.y - r + inset;
+            let y_max = pocket.center.y + r - inset;
             let safe_z = pocket.top_z + 10.0;
-            let z_floor = pocket.floor_z + leave;
+            // Floor: nominal floor plus axial skin, then drop by the
+            // break-through value so through-pockets get cleared.
+            let z_floor = pocket.floor_z + floor_skin - break_through;
             if x_min >= x_max || y_min >= y_max || pocket.top_z <= z_floor {
                 continue;
             }
@@ -134,10 +168,14 @@ impl ToolpathStrategy for PocketClearing {
                         let t = i as f64 / steps as f64;
                         let x = xa + (xb - xa) * t;
 
-                        // Reject XY positions outside the pocket's circular footprint.
+                        // Reject XY positions outside the pocket's
+                        // circular footprint. The inset matches the
+                        // raster-bound inset above so the wall skin
+                        // is honoured along the curved boundary too.
                         let dx = x - pocket.center.x;
                         let dy = y - pocket.center.y;
-                        if dx * dx + dy * dy > (r - tool_r) * (r - tool_r) {
+                        let max_r = (r - inset).max(0.0);
+                        if dx * dx + dy * dy > max_r * max_r {
                             continue;
                         }
 
@@ -153,7 +191,7 @@ impl ToolpathStrategy for PocketClearing {
                         if let Some(toi) = model.mesh.cast_local_ray(
                             &ray, (safe_z - z_floor) as f32, true,
                         ) {
-                            hit_z = (safe_z - toi as f64).max(z_floor) + leave;
+                            hit_z = (safe_z - toi as f64).max(z_floor) + floor_skin;
                         }
                         let target_z = z.max(hit_z);
                         row.push(Point3::new(x, y, target_z));
@@ -190,6 +228,8 @@ impl ToolpathStrategy for PocketClearing {
                 }
             }
         }
+
+        crate::strategies::apply_entry_mode(&mut tp, &params.entry_mode, 0.5);
 
         Ok(vec![tp])
     }
@@ -230,9 +270,13 @@ mod tests {
             step_over: 0.5,
             feed_rate: 600.0,
             stock_to_leave: 0.0,
+            floor_stock_mm: None,
+            wall_stock_mm: None,
+            break_through_mm: 0.0,
             direction: crate::strategies::CutDirection::Climb,
             z_range: crate::strategies::ZRange::default(),
             spring_pass: crate::strategies::SpringPass::default(),
+            entry_mode: crate::strategies::EntryMode::default(),
         };
         let tool = Tool::flat_end(1, "6mm flat", 6.0, 20.0);
         let machine = crate::kinematics::default_machines::default_trunnion_config();

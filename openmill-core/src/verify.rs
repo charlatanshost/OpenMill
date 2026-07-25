@@ -6,7 +6,10 @@
 //! undefined.
 //!
 //! Catches the most common ways to lose a tool:
-//! - point outside the machine's linear travel limits
+//! - point outside the machine's linear travel limits, measured in the
+//!   **machine frame** — the pivot-compensated position the post emits, not
+//!   the workpiece coordinate, which on a trunnion diverges from it sharply
+//!   as A grows
 //! - tool axis reachable only with an out-of-range A or C joint
 //! - a `MoveType::Linear` (cutting) point with `feed_rate <= 0`
 //! - tool-tip path dives **below** the part's bottom (Z < part bottom)
@@ -16,9 +19,8 @@
 //! safely call it before every export and surface results in the log.
 
 use nalgebra::{Isometry3, Translation3, UnitQuaternion, Vector3};
-use parry3d::shape::TriMesh;
 
-use crate::kinematics::{InverseKinematics, MachineConfig, TableTable};
+use crate::kinematics::{JointSolver, MachineConfig, TableTable};
 use crate::model::WorkpieceModel;
 use crate::tool::{holder_collision, Tool};
 use crate::toolpath::{MoveType, Toolpath};
@@ -88,6 +90,25 @@ pub fn verify_job(
     issues
 }
 
+/// Most issues of one kind to report per toolpath before collapsing the rest
+/// into a single summary line — a wholly unreachable path would otherwise
+/// push one issue per point into the UI log.
+const MAX_ISSUES_PER_KIND: usize = 5;
+
+/// Check that every point is reachable and lands inside the linear travel.
+///
+/// Two things this deliberately does *not* do:
+///
+/// * It does not re-test A and C against their limits after IK. `ik` filters
+///   by those limits itself and reports [`IkError::OutOfLimits`] when nothing
+///   survives, so a post-IK re-check can only ever be dead code — the reason
+///   an earlier version of this function silently passed out-of-limits
+///   orientations straight through to the post.
+/// * It does not compare the workpiece coordinate against travel. The axes
+///   have to reach the *machine-frame* position, which the rotary swing and
+///   pivot offset can move a long way from the programmed point.
+///
+/// [`IkError::OutOfLimits`]: crate::kinematics::IkError::OutOfLimits
 fn check_axis_limits(
     tp: &Toolpath,
     tp_idx: usize,
@@ -96,52 +117,74 @@ fn check_axis_limits(
     issues: &mut Vec<Issue>,
 ) {
     let lim = &machine.travel_limits;
-    for (i, p) in tp.points.iter().enumerate() {
-        if p.position.x < lim.x.0 || p.position.x > lim.x.1 {
-            issues.push(Issue::err(format!(
-                "X={:.3} outside travel [{:.1}, {:.1}] in \"{}\" point #{}",
-                p.position.x, lim.x.0, lim.x.1, tp.name, i,
-            )).at(tp_idx, i));
-        }
-        if p.position.y < lim.y.0 || p.position.y > lim.y.1 {
-            issues.push(Issue::err(format!(
-                "Y={:.3} outside travel [{:.1}, {:.1}] in \"{}\" point #{}",
-                p.position.y, lim.y.0, lim.y.1, tp.name, i,
-            )).at(tp_idx, i));
-        }
-        if p.position.z < lim.z.0 || p.position.z > lim.z.1 {
-            issues.push(Issue::err(format!(
-                "Z={:.3} outside travel [{:.1}, {:.1}] in \"{}\" point #{}",
-                p.position.z, lim.z.0, lim.z.1, tp.name, i,
-            )).at(tp_idx, i));
-        }
-        // Rotary limits only checked when IK constructs successfully and the
-        // tool axis isn't near-vertical (the post-processor skips IK for
-        // vertical and emits A=0, C=0 itself).
-        if let Some(tt) = tt {
-            if p.orientation.z.abs() < 1.0 - 1e-6 {
-                if let Ok(solutions) = tt.ik(&p.position, &p.orientation) {
-                    let [_, _, _, a, c] = solutions[0];
-                    let a_rad = a.to_radians();
-                    let c_rad = c.to_radians();
-                    let crate::kinematics::KinematicType::TableTable { a_axis, c_axis } = &machine.axes;
-                    if a_rad < a_axis.min_angle || a_rad > a_axis.max_angle {
-                        issues.push(Issue::err(format!(
-                            "A={:.2}° outside [{:.1}, {:.1}] in \"{}\" point #{}",
-                            a, a_axis.min_angle.to_degrees(), a_axis.max_angle.to_degrees(),
-                            tp.name, i,
-                        )).at(tp_idx, i));
-                    }
-                    if c_rad < c_axis.min_angle || c_rad > c_axis.max_angle {
-                        issues.push(Issue::err(format!(
-                            "C={:.2}° outside [{:.1}, {:.1}] in \"{}\" point #{}",
-                            c, c_axis.min_angle.to_degrees(), c_axis.max_angle.to_degrees(),
-                            tp.name, i,
-                        )).at(tp_idx, i));
-                    }
+
+    // Kinematics failed to build — fall back to checking the programmed
+    // coordinate, which is better than checking nothing.
+    let Some(tt) = tt else {
+        for (i, p) in tp.points.iter().enumerate() {
+            for (name, v, (lo, hi)) in [
+                ("X", p.position.x, lim.x),
+                ("Y", p.position.y, lim.y),
+                ("Z", p.position.z, lim.z),
+            ] {
+                if v < lo || v > hi {
+                    issues.push(Issue::err(format!(
+                        "{name}={v:.3} outside travel [{lo:.1}, {hi:.1}] in \"{}\" point #{i}",
+                        tp.name,
+                    )).at(tp_idx, i));
                 }
             }
         }
+        return;
+    };
+
+    // One solver per toolpath: the machine is free to reposition between
+    // toolpaths, but has to stay continuous within one.
+    let mut solver = JointSolver::new(tt);
+    let mut unreachable = 0usize;
+    let mut over_travel = 0usize;
+
+    for (i, p) in tp.points.iter().enumerate() {
+        let joints = match solver.solve_point(tt, p) {
+            Ok(j) => j,
+            Err(e) => {
+                unreachable += 1;
+                if unreachable <= MAX_ISSUES_PER_KIND {
+                    issues.push(Issue::err(format!(
+                        "Tool axis ({:.3}, {:.3}, {:.3}) is unreachable in \"{}\" point #{i}: {e}",
+                        p.orientation.x, p.orientation.y, p.orientation.z, tp.name,
+                    )).at(tp_idx, i));
+                }
+                continue;
+            }
+        };
+
+        let [mx, my, mz, a, c] = joints;
+        for (name, v, (lo, hi)) in [("X", mx, lim.x), ("Y", my, lim.y), ("Z", mz, lim.z)] {
+            if v < lo || v > hi {
+                over_travel += 1;
+                if over_travel <= MAX_ISSUES_PER_KIND {
+                    issues.push(Issue::err(format!(
+                        "Machine {name}={v:.3} outside travel [{lo:.1}, {hi:.1}] in \
+                         \"{}\" point #{i} (workpiece {:.3}, {:.3}, {:.3} at A{a:.2}° C{c:.2}°)",
+                        tp.name, p.position.x, p.position.y, p.position.z,
+                    )).at(tp_idx, i));
+                }
+            }
+        }
+    }
+
+    if unreachable > MAX_ISSUES_PER_KIND {
+        issues.push(Issue::err(format!(
+            "…and {} more unreachable points in \"{}\"",
+            unreachable - MAX_ISSUES_PER_KIND, tp.name,
+        )));
+    }
+    if over_travel > MAX_ISSUES_PER_KIND {
+        issues.push(Issue::err(format!(
+            "…and {} more over-travel points in \"{}\"",
+            over_travel - MAX_ISSUES_PER_KIND, tp.name,
+        )));
     }
 }
 
@@ -221,15 +264,11 @@ pub fn has_errors(issues: &[Issue]) -> bool {
     issues.iter().any(|i| i.level == IssueLevel::Error)
 }
 
-// Type alias so `tt.ik(&pos, &axis)` doesn't require importing the trait at
-// every call site for tests.
-#[allow(dead_code)]
-type _IkBound = dyn Fn(&TriMesh) -> ();
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::kinematics::default_machines::default_trunnion_config;
+    use parry3d::shape::TriMesh;
     use crate::strategies::{ThreePlusTwo, ThreePlusTwoParams, ToolpathStrategy};
     use crate::tool::Tool;
     use crate::model::{StockShape, WorkpieceModel};
@@ -276,6 +315,86 @@ mod tests {
         tp.points.push(crate::ToolpathPoint::rapid(nalgebra::Point3::new(99999.0, 0.0, 5.0)));
         let issues = verify_job(&[tp], &default_trunnion_config(), &[], None);
         assert!(issues.iter().any(|i| i.level == IssueLevel::Error && i.message.contains("X=")));
+    }
+
+    /// Regression: an orientation no rotary pair can reach used to slip
+    /// through verification entirely. `ik` filters by rotary limits and
+    /// returns `Err(OutOfLimits)`, and the old `if let Ok(..)` swallowed
+    /// exactly the case the check existed to catch — after which the post
+    /// substituted A=0, C=0 and cut the part flat.
+    #[test]
+    fn flags_orientation_outside_rotary_limits() {
+        use crate::kinematics::{KinematicType, RotaryAxis};
+
+        let mut machine = default_trunnion_config();
+        // A restricted to [0°, 10°] — a 60° tilt is unreachable on either
+        // branch (the secondary one is negative A).
+        machine.axes = KinematicType::TableTable {
+            a_axis: RotaryAxis {
+                axis_vector: Vector3::x_axis(),
+                min_angle: 0.0,
+                max_angle: 10_f64.to_radians(),
+                home_angle: 0.0,
+            },
+            c_axis: RotaryAxis {
+                axis_vector: Vector3::z_axis(),
+                min_angle: (-360_f64).to_radians(),
+                max_angle: (360_f64).to_radians(),
+                home_angle: 0.0,
+            },
+        };
+
+        let tilt = 60_f64.to_radians();
+        let mut tp = Toolpath::new(1, crate::OperationType::Roughing, "unreachable");
+        tp.points.push(crate::ToolpathPoint {
+            position: nalgebra::Point3::new(0.0, 0.0, 0.0),
+            orientation: nalgebra::Unit::new_normalize(Vector3::new(tilt.sin(), 0.0, tilt.cos())),
+            feed_rate: 500.0,
+            move_type: MoveType::Linear,
+        });
+
+        let issues = verify_job(&[tp], &machine, &[], None);
+        assert!(
+            issues.iter().any(|i| i.level == IssueLevel::Error && i.message.contains("unreachable")),
+            "out-of-limits orientation must be an error, got: {issues:#?}"
+        );
+    }
+
+    /// Regression: travel was compared against the *workpiece* coordinate.
+    /// With the table tilted, the machine-frame position the post emits can
+    /// be far outside travel while the programmed point looks harmless.
+    #[test]
+    fn flags_over_travel_only_visible_in_machine_frame() {
+        let mut machine = default_trunnion_config();
+        machine.travel_limits = crate::AxisLimits {
+            x: (-200.0, 200.0),
+            y: (-200.0, 200.0),
+            z: (-200.0, 200.0),
+        };
+
+        // Workpiece point sits comfortably inside every limit…
+        let pos = nalgebra::Point3::new(0.0, 0.0, 160.0);
+        let lim = &machine.travel_limits;
+        assert!(pos.x > lim.x.0 && pos.x < lim.x.1);
+        assert!(pos.y > lim.y.0 && pos.y < lim.y.1);
+        assert!(pos.z > lim.z.0 && pos.z < lim.z.1);
+
+        // …but at A = 90° the trunnion swings it about the pivot 50 mm below
+        // the table, putting machine Y at −210 mm — 10 mm past the stop.
+        let a = 90_f64.to_radians();
+        let mut tp = Toolpath::new(1, crate::OperationType::Roughing, "swung");
+        tp.points.push(crate::ToolpathPoint {
+            position: pos,
+            orientation: nalgebra::Unit::new_normalize(Vector3::new(0.0, a.sin(), a.cos())),
+            feed_rate: 500.0,
+            move_type: MoveType::Linear,
+        });
+
+        let issues = verify_job(&[tp], &machine, &[], None);
+        assert!(
+            issues.iter().any(|i| i.level == IssueLevel::Error && i.message.contains("Machine Y=")),
+            "machine-frame over-travel must be flagged, got: {issues:#?}"
+        );
     }
 
     #[test]

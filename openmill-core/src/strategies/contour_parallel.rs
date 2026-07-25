@@ -26,8 +26,25 @@ pub struct ContourParallelParams {
     pub tolerance: f64,
     /// Stock to leave on the part surface [mm]. The contour offset normal
     /// is pushed outward by this amount so the cut stays clear of the part.
+    /// Used as the default for both axial and radial skin unless
+    /// overridden by `floor_stock_mm` / `wall_stock_mm`.
     #[serde(default)]
     pub stock_to_leave: f64,
+    /// Optional override for the axial (Z floor) skin [mm]. `None`
+    /// falls back to `stock_to_leave`. Affects the lowest Z level the
+    /// strategy emits.
+    #[serde(default)]
+    pub floor_stock_mm: Option<f64>,
+    /// Optional override for the radial (wall) skin [mm]. `None`
+    /// falls back to `stock_to_leave`. Controls how far outward each
+    /// waterline pass sits from the part surface.
+    #[serde(default)]
+    pub wall_stock_mm: Option<f64>,
+    /// Cut past the bottom of the part by this much [mm]. Useful when
+    /// the bottom of the contour is a through-feature and you want a
+    /// clean edge at the back side.
+    #[serde(default)]
+    pub break_through_mm: f64,
     #[serde(default)]
     pub direction: crate::strategies::CutDirection,
     #[serde(default)]
@@ -43,6 +60,9 @@ impl Default for ContourParallelParams {
             feed_rate: 600.0,
             tolerance: 0.01,
             stock_to_leave: 0.0,
+            floor_stock_mm: None,
+            wall_stock_mm: None,
+            break_through_mm: 0.0,
             direction: crate::strategies::CutDirection::Climb,
             z_range: crate::strategies::ZRange::default(),
             spring_pass: crate::strategies::SpringPass::default(),
@@ -70,10 +90,16 @@ impl ToolpathStrategy for ContourParallel {
         // can reach the outer stock material on each pass.
         let part_aabb = &model.aabb;
         let stock_aabb = model.stock_aabb();
-        let z_min = part_aabb.mins.z as f64;
+        let break_through = params.break_through_mm.max(0.0);
+        let z_min = part_aabb.mins.z as f64 - break_through;
         let z_max = stock_aabb.maxs.z as f64;
         let safe_z = z_max + 10.0;
         let tool_r = tool.shape.diameter() / 2.0;
+        // Radial (wall) skin: how far outward each waterline pass sits
+        // from the part wall. Defaults to `stock_to_leave` unless
+        // overridden — finishing ops usually want a small value here
+        // even when the floor skin is 0.
+        let wall_skin = params.wall_stock_mm.unwrap_or(params.stock_to_leave).max(0.0);
 
         let mut toolpaths = Vec::new();
         let mut z = z_max;
@@ -107,9 +133,10 @@ impl ToolpathStrategy for ContourParallel {
                         normal = -dir; // Fallback to ray direction
                     }
 
-                    // Tool-radius offset + stock-to-leave, both along the wall
-                    // normal so the contour stays clear of the part.
-                    let pos = hit_point.cast::<f64>() + normal * (tool_r + params.stock_to_leave.max(0.0));
+                    // Tool-radius offset + wall skin, both along the
+                    // wall normal so the contour stays clear of the
+                    // part by exactly `wall_skin` mm.
+                    let pos = hit_point.cast::<f64>() + normal * (tool_r + wall_skin);
                     pass_points.push(ToolpathPoint {
                         position: nalgebra::Point3::new(pos.x, pos.y, z),
                         orientation: nalgebra::Vector3::z_axis(),

@@ -736,6 +736,13 @@ impl Viewport {
                     binding: 1,
                     resource: voxel_volume.uniform_buffer.as_entire_binding(),
                 },
+                // SDF (textureLoad in the shader — no sampler binding)
+                // so the carve shader can refuse to remove voxels
+                // lying inside the finished-part envelope.
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&voxel_volume.sdf_view),
+                },
             ],
         }));
 
@@ -804,20 +811,52 @@ impl Viewport {
     /// non-Smooth sessions never allocate it. Cheap on 128³ (~few ms
     /// per dispatch); 256³ may run 15–25 ms on a typical desktop GPU.
     pub fn extract_iso_surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let Some(vol) = self.voxel_volume.as_ref() else { return };
+        let Some(vol) = self.voxel_volume.as_ref() else {
+            log::warn!("extract_iso_surface: no voxel volume");
+            return;
+        };
         if self.mc.is_none() {
+            log::info!("extract_iso_surface: building MarchingCubes (first call)…");
+            // Install a sync error handler so wgpu validation errors
+            // get captured instead of taking down the process. The
+            // collector also feeds the post-exit dialog so the user
+            // has something concrete to copy when reporting a bug.
+            let collector = crate::errors::global();
+            device.on_uncaptured_error(Box::new(move |err| {
+                collector.push(format!("wgpu uncaptured error: {err}"));
+            }));
             self.mc = Some(crate::marching_cubes::MarchingCubes::new(device));
+            log::info!("extract_iso_surface: MarchingCubes built.");
         }
         let mc = self.mc.as_mut().expect("mc just initialised");
         if mc.bind_group.is_none() {
+            log::info!("extract_iso_surface: binding voxel texture to MC.");
             mc.bind_voxel(device, &vol.view, &vol.uniform_buffer);
         }
+        log::debug!("extract_iso_surface: dispatching MC compute.");
         mc.extract(device, queue, vol.resolution);
     }
 
     #[allow(dead_code)]
     pub fn iso_surface_ready(&self) -> bool {
         self.mc.as_ref().map(|m| m.has_geometry).unwrap_or(false)
+    }
+
+    /// Snapshot the current iso-surface mesh back to the CPU as a
+    /// flat float array (9 floats per vertex, triangles consecutive).
+    /// Returns an empty `Vec` if the iso-surface hasn't been
+    /// extracted yet. Blocks until the GPU has produced the data —
+    /// fine for an explicit "Export STL" menu item, not for a hot
+    /// loop.
+    pub fn download_iso_surface(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Vec<f32> {
+        self.mc
+            .as_ref()
+            .map(|mc| mc.download(device, queue))
+            .unwrap_or_default()
     }
 
     /// Replace the SDF texture sampled by Verify mode. The render bind
@@ -852,6 +891,28 @@ impl Viewport {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&vol.sdf_sampler),
+                },
+            ],
+        }));
+        // Compute bind group also references the SDF (so the carve
+        // shader can skip voxels inside the part envelope). Rebuild it
+        // here too, otherwise the carve keeps reading the 1×1×1
+        // placeholder and treats every voxel as carvable stock.
+        self.voxel_compute_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("voxel_compute_bg"),
+            layout: &vol.compute_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&vol.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: vol.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&vol.sdf_view),
                 },
             ],
         }));
@@ -901,20 +962,40 @@ impl Viewport {
         self.voxel_uniforms.tool_end   = [end_pos.x,   end_pos.y,   end_pos.z,   1.0];
         self.voxel_uniforms.tool_axis_start = [axis_start.x, axis_start.y, axis_start.z, 0.0];
         self.voxel_uniforms.tool_axis_end   = [axis_end.x,   axis_end.y,   axis_end.z,   0.0];
-        // Cutting length is the flute length — the shank above shouldn't
-        // remove material in a normal cut (and modelling it as cutting would
-        // gouge stock above the tool).
+        // Pack the cutter geometry the GPU shader needs so the carve
+        // volume matches the *actual* cutter shape (not a fat capsule
+        // of constant `tool_r`). For a chamfer / tapered bit the cone
+        // is much thinner near the tip than at the flute top; using
+        // constant max_r over-carves the stock around the tip and
+        // makes the simulation show cuts going through the model.
         let cutting_len = tool.shape.flute_length() as f32;
+        let max_r = tool.shape.diameter() as f32 * 0.5;
+        let (tip_r, taper_tan, shape_id): (f32, f32, f32) = match tool.shape {
+            openmill_core::ToolShape::BallEnd { .. } => (0.0, 0.0, 1.0),
+            openmill_core::ToolShape::ChamferMill { tip_diameter, taper_angle, .. }
+            | openmill_core::ToolShape::TaperedMill { tip_diameter, taper_angle, .. } => (
+                tip_diameter as f32 * 0.5,
+                (taper_angle as f32).to_radians().tan(),
+                2.0,
+            ),
+            openmill_core::ToolShape::BullNose { corner_radius, .. } => {
+                // Shader re-uses tip_r as the corner radius for bull-nose.
+                (corner_radius as f32, 0.0, 3.0)
+            }
+            // Flat-bottomed cutters (FlatEnd, Drill, ThreadMill, Lollipop,
+            // Dovetail fall back to flat for the carve approximation):
+            _ => (max_r, 0.0, 0.0),
+        };
         self.voxel_uniforms.tool_params = [
-            tool.shape.diameter() as f32 * 0.5,
+            max_r,
             cutting_len.max(0.5),
-            0.0,
-            0.0,
+            tip_r,
+            taper_tan,
         ];
-        // Stamp this carve with the op's id so the surface picks up the
-        // right palette entry. Stored as f32 — the shader rounds back to
-        // u32 before use.
-        self.voxel_uniforms.op_info = [op_id as f32, 0.0, 0.0, 0.0];
+        // op_info: x = op_id, y = verify mode flag (set elsewhere when
+        // rendering), z = tolerance, w = tool shape id used by the
+        // carve shader to pick the right end-cap / radius model.
+        self.voxel_uniforms.op_info = [op_id as f32, 0.0, 0.0, shape_id];
 
         queue.write_buffer(&vol.uniform_buffer, 0, bytemuck::cast_slice(&[self.voxel_uniforms]));
 

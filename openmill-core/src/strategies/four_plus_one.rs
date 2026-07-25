@@ -50,9 +50,22 @@ pub struct FourPlusOneParams {
     /// Cutting feed rate [mm/min].
     pub feed_rate: f64,
 
-    /// Stock to leave on the part surface [mm].
+    /// Stock to leave on the part surface [mm]. Default for both
+    /// floor and wall skin unless overridden.
     #[serde(default)]
     pub stock_to_leave: f64,
+    /// Optional override for the axial skin [mm] along the tilted Z
+    /// axis. `None` falls back to `stock_to_leave`.
+    #[serde(default)]
+    pub floor_stock_mm: Option<f64>,
+    /// Optional override for the radial (wall) skin [mm]. Reserved
+    /// for parity with other strategies.
+    #[serde(default)]
+    pub wall_stock_mm: Option<f64>,
+    /// Cut past the bottom of the part by this much [mm], measured
+    /// along the tilted Z axis.
+    #[serde(default)]
+    pub break_through_mm: f64,
     #[serde(default)]
     pub direction: crate::strategies::CutDirection,
     #[serde(default)]
@@ -75,6 +88,9 @@ impl Default for FourPlusOneParams {
             step_over: 0.5,
             feed_rate: 700.0,
             stock_to_leave: 0.0,
+            floor_stock_mm: None,
+            wall_stock_mm: None,
+            break_through_mm: 0.0,
             direction: crate::strategies::CutDirection::Climb,
             z_range: crate::strategies::ZRange::default(),
             spring_pass: crate::strategies::SpringPass::default(),
@@ -180,7 +196,10 @@ impl ToolpathStrategy for FourPlusOne {
             let ly_min = local_mins.y + tool_r;
             let ly_max = local_maxs.y - tool_r;
             let lz_top = local_maxs.z;
-            let lz_bot = local_mins.z;
+            // Break-through extends the local-Z floor on every pass.
+            let break_through = params.break_through_mm.max(0.0);
+            let lz_bot = local_mins.z - break_through;
+            let floor_skin = params.floor_stock_mm.unwrap_or(params.stock_to_leave).max(0.0);
 
             if lx_min >= lx_max || ly_min >= ly_max {
                 continue;
@@ -228,9 +247,9 @@ impl ToolpathStrategy for FourPlusOne {
                             hit_lz = (safe_lz - toi as f64).max(lz_bot);
                         }
 
-                        // Stock-to-leave: hold cutting moves above the part
-                        // surface in the local-Z direction.
-                        let hit_lz = hit_lz + params.stock_to_leave.max(0.0);
+                        // Floor skin: hold cutting moves above the
+                        // part surface in the local-Z direction.
+                        let hit_lz = hit_lz + floor_skin;
                         let target_lz = lz.max(hit_lz);
                         segment_pts.push(Point3::new(clx, ly, target_lz));
                     }

@@ -20,10 +20,10 @@ use openmill_core::{
     AdaptiveClearing, AdaptiveClearingParams, ContourParallel, ContourParallelParams,
     Drilling5Axis, DrillingParams, FourPlusOne, FourPlusOneParams, GeodesicParallel,
     GeodesicParams, Job, MachineConfig, MultiAxisRoughing, MultiAxisRoughingParams, Operation,
-    PencilParams, PencilTracing, PocketClearing, PocketClearingParams, SurfaceNormal5Axis,
-    SurfaceNormal5AxisParams, Swarf5Axis, Swarf5AxisParams, Tapping, TappingParams,
-    ThreadMilling, ThreadMillingParams, ThreePlusTwo, ThreePlusTwoParams, Tool, Toolpath,
-    ToolpathStrategy, WorkpieceModel,
+    PencilParams, PencilTracing, PocketClearing, PocketClearingParams, Simultaneous4Axis,
+    Simultaneous4AxisParams, SurfaceNormal5Axis, SurfaceNormal5AxisParams, Swarf5Axis,
+    Swarf5AxisParams, Tapping, TappingParams, ThreadMilling, ThreadMillingParams, ThreePlusTwo,
+    ThreePlusTwoParams, Tool, Toolpath, ToolpathStrategy, WorkpieceModel,
 };
 
 // ── Public messages ─────────────────────────────────────────────────────────
@@ -270,6 +270,10 @@ fn dispatch_strategy(
         "Pocket Clearing" => {
             let p: PocketClearingParams = serde_json::from_value(params).unwrap_or_default();
             PocketClearing.generate(model, tool, machine, &p)
+        }
+        "Simultaneous 4-Axis" => {
+            let p: Simultaneous4AxisParams = serde_json::from_value(params).unwrap_or_default();
+            Simultaneous4Axis.generate(model, tool, machine, &p)
         }
         "Simultaneous 5-Axis Roughing" => {
             let p: MultiAxisRoughingParams = serde_json::from_value(params).unwrap_or_default();
